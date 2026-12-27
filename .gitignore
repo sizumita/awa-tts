@@ -1,0 +1,17 @@
+# Native compiled executables
+awa-tts
+awa-g2p
+awa-g2p-cf
+awa-g2p-ext
+awa-g2p-hybrid
+awa-g2p-win.exe
+*.o
+*.dSYM/
+.DS_Store
+/tmp/
+*.wav
+demo/frames/
+demo/audio/
+demo/lines/
+demo/envelope.bin
+demo/render_demo

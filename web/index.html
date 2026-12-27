@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>awa-tts — 2 KB Japanese TTS + 5.5 KB Kanji G2P (WASM Live Demo)</title>
+<meta name="description" content="2,016-byte Japanese neural TTS + 5,619-byte standalone Kanji G2P running 100% client-side in WebAssembly.">
+<style>
+  :root {
+    --bg: #2e4031;
+    --bg-deep: #243327;
+    --surface: #364b39;
+    --surface-2: #2b3c2e;
+    --border: rgba(255, 255, 255, 0.11);
+    --text: #f5f8f5;
+    --muted: #b9c9bc;
+    --dim: rgba(245, 248, 245, 0.45);
+    --gold: #e5c365;
+    --gold-bright: #f2d57e;
+    --gold-soft: rgba(229, 195, 101, 0.16);
+    --mint: #8be6b6;
+    --pink: #f4a4b8;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: radial-gradient(1200px 600px at 50% -10%, #3d5440 0%, var(--bg) 55%, var(--bg-deep) 100%);
+    color: var(--text);
+    font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 28px 20px 60px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 24px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-title {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    line-height: 1.1;
+  }
+  .brand-sub {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(20, 30, 22, 0.45);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .hud-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--gold);
+    box-shadow: 0 0 10px var(--gold);
+  }
+  .hud-dot.ready { background: var(--mint); box-shadow: 0 0 10px var(--mint); }
+  .hud-dot.err { background: #ff7b7b; box-shadow: 0 0 10px #ff7b7b; }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  @media (max-width: 640px) {
+    .hero-grid { grid-template-columns: 1fr; }
+  }
+  .stat-card {
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .stat-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    letter-spacing: 0.03em;
+  }
+  .stat-val {
+    font-size: 26px;
+    font-weight: 800;
+    color: var(--gold);
+    margin: 4px 0 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-sub {
+    font-size: 11.5px;
+    color: var(--dim);
+  }
+
+  .card {
+    background: rgba(34, 48, 37, 0.72);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.22);
+    backdrop-filter: blur(8px);
+    margin-bottom: 18px;
+  }
+  .presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .chip {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .chip:hover {
+    background: var(--gold-soft);
+    border-color: rgba(229, 195, 101, 0.45);
+    color: var(--text);
+  }
+  textarea {
+    width: 100%;
+    min-height: 88px;
+    resize: vertical;
+    background: var(--bg-deep);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 17px;
+    line-height: 1.55;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  textarea:focus {
+    border-color: var(--gold);
+  }
+
+  .controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 14px;
+  }
+  .mode-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mode-label {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  select {
+    background: var(--bg-deep);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 13px;
+    font-family: inherit;
+    cursor: pointer;
+    outline: none;
+  }
+  select:focus { border-color: var(--gold); }
+
+  .btn-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  button.primary {
+    background: linear-gradient(180deg, var(--gold-bright), var(--gold));
+    color: #1f2b21;
+    border: none;
+    border-radius: 12px;
+    padding: 11px 22px;
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    box-shadow: 0 6px 18px rgba(229, 195, 101, 0.25);
+    transition: transform 0.12s ease, opacity 0.15s ease;
+  }
+  button.primary:hover:not(:disabled) { transform: translateY(-1px); }
+  button.primary:active:not(:disabled) { transform: translateY(0); }
+  button.primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.secondary {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 15px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  button.secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.13); }
+  button.secondary:disabled { opacity: 0.38; cursor: not-allowed; }
+
+  .reading-box {
+    margin-top: 14px;
+    padding: 11px 14px;
+    border-radius: 10px;
+    background: rgba(18, 28, 20, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .reading-tag {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--gold);
+    background: var(--gold-soft);
+    padding: 2px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+  .reading-text {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 14px;
+    color: #e9f2ea;
+    word-break: break-all;
+  }
+
+  .viz-wrap {
+    margin-top: 16px;
+    background: #233226;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    padding: 14px 16px 10px;
+  }
+  canvas#wave {
+    width: 100%;
+    height: 116px;
+    display: block;
+  }
+  .metrics {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .metrics strong { color: var(--gold); font-weight: 700; }
+
+  .compare-card h2 {
+    margin: 0 0 14px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--muted);
+    letter-spacing: 0.03em;
+  }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 150px 1fr 86px;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
+  @media (max-width: 560px) {
+    .bar-row { grid-template-columns: 112px 1fr 72px; font-size: 12px; }
+  }
+  .bar-track {
+    height: 12px;
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.32);
+  }
+  .bar-fill.awa {
+    background: linear-gradient(90deg, var(--gold), var(--gold-bright));
+    box-shadow: 0 0 10px rgba(229, 195, 101, 0.5);
+  }
+  .bar-size {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .bar-row.highlight .bar-name,
+  .bar-row.highlight .bar-size {
+    color: var(--gold);
+    font-weight: 700;
+  }
+
+  .footer {
+    margin-top: 26px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--dim);
+    line-height: 1.7;
+  }
+  .footer a {
+    color: var(--gold);
+    text-decoration: none;
+  }
+  .footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <!-- Cute golden millet-grain chibi mascot (awa-tts) -->
+      <svg width="46" height="46" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <radialGradient id="millet" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stop-color="#f7df8d"/>
+            <stop offset="70%" stop-color="#e5c365"/>
+            <stop offset="100%" stop-color="#c9a140"/>
+          </radialGradient>
+        </defs>
+        <ellipse cx="32" cy="57" rx="14" ry="3.5" fill="rgba(0,0,0,0.28)"/>
+        <path d="M23 49 L21 55 M41 49 L43 55 M14 35 L9 38 M50 35 L55 38" stroke="#e5c365" stroke-width="3.2" stroke-linecap="round"/>
+        <ellipse cx="32" cy="31" rx="20" ry="22" fill="url(#millet)"/>
+        <rect x="17" y="20" width="30" height="20" rx="8" fill="#1e2a21"/>
+        <circle cx="25.5" cy="29.5" r="3" fill="#8be6b6"/>
+        <circle cx="38.5" cy="29.5" r="3" fill="#8be6b6"/>
+        <circle cx="24.5" cy="28.5" r="1" fill="#ffffff"/>
+        <circle cx="37.5" cy="28.5" r="1" fill="#ffffff"/>
+        <ellipse cx="21.5" cy="34" rx="2.6" ry="1.4" fill="#f4a4b8" opacity="0.85"/>
+        <ellipse cx="42.5" cy="34" rx="2.6" ry="1.4" fill="#f4a4b8" opacity="0.85"/>
+        <path d="M29.5 34 Q32 36.6 34.5 34" stroke="#8be6b6" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="brand-title">awa-tts</div>
+        <div class="brand-sub">2 KB 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
+      </div>
+    </div>
+    <div class="hud-pill">
+      <span id="statusDot" class="hud-dot"></span>
+      <span id="statusText">WASM + モデルを読み込み中...</span>
+    </div>
+  </header>
+
+  <section class="hero-grid">
+    <div class="stat-card">
+      <div class="stat-label">音声モデル (K2FN)</div>
+      <div class="stat-val" id="voiceBytes">2,016 B</div>
+      <div class="stat-sub">1.97 KB — 24 kHz ニューラルTTS</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">漢字 G2P モデル (AG2U)</div>
+      <div class="stat-val" id="g2pBytes">5,619 B</div>
+      <div class="stat-sub" id="g2pSub">5.49 KB — 漢字読み + アクセント</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">ブラウザ総ダウンロード</div>
+      <div class="stat-val" id="totalBytes">44.1 KB</div>
+      <div class="stat-sub">WASM 2エンジン + AIモデル合計</div>
+    </div>
+  </section>
+
+  <main class="card">
+    <div class="presets" id="presets">
+      <button class="chip" data-text="おはようございます。今日もいい天気ですね。">おはようございます</button>
+      <button class="chip" data-text="明日の天気は晴れです。">明日の天気</button>
+      <button class="chip" data-text="日本の小さな音声合成モデルです。">2KB自己紹介</button>
+      <button class="chip" data-text="漢字の読み方も、小さなモデルで変換しています。">漢字G2P紹介</button>
+      <button class="chip" data-text="あわてぃーてぃーえすは、オフラインでも動きます。">オフライン動作</button>
+    </div>
+
+    <textarea id="inputText" placeholder="日本語テキストを入力（漢字・ひらがな・カタカナ・句読点対応）">おはようございます。今日もいい天気ですね。</textarea>
+
+    <div class="controls-row">
+      <div class="mode-group">
+        <span class="mode-label">漢字 G2P:</span>
+        <select id="g2pMode">
+          <option value="5kb" selected>awa-g2p-5kb.ag2u (5.5 KB / 1,050漢字)</option>
+          <option value="6kb">awa-g2p.ag2u (6.2 KB / 1,200漢字)</option>
+          <option value="off">OFF (ひらがな・カタカナ直接入力 / 0 B)</option>
+        </select>
+      </div>
+      <div class="btn-group">
+        <button id="speakBtn" class="primary" disabled>
+          <span>▶ しゃべる</span>
+        </button>
+        <button id="stopBtn" class="secondary" disabled>停止</button>
+        <button id="dlBtn" class="secondary" disabled>WAV 保存</button>
+      </div>
+    </div>
+
+    <div class="reading-box">
+      <span class="reading-tag">G2P 読み</span>
+      <span id="readingOut" class="reading-text">（ここに変換後の読み・アクセントが表示されます）</span>
+    </div>
+
+    <div class="viz-wrap">
+      <canvas id="wave" width="800" height="116"></canvas>
+      <div class="metrics">
+        <span>話しているのは <strong>awa-voice-2kb.k2fn (2.0 KB)</strong></span>
+        <span id="perfText">待機中 — Ctrl/⌘ + Enter で即再生</span>
+      </div>
+    </div>
+  </main>
+
+  <section class="card compare-card">
+    <h2>モデルサイズ比較（chibi-tts 3.1 MB → awa-tts 2.0 KB = 99.94% 削減）</h2>
+    <div class="bar-row">
+      <span class="bar-name">chibi-tts</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
+      <span class="bar-size">3,100 KB</span>
+    </div>
+    <div class="bar-row">
+      <span class="bar-name">kome-min</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 14%"></div></div>
+      <span class="bar-size">15.8 KB</span>
+    </div>
+    <div class="bar-row highlight">
+      <span class="bar-name">awa-tts (音声)</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 2.2%"></div></div>
+      <span class="bar-size">2.0 KB</span>
+    </div>
+    <div class="bar-row highlight">
+      <span class="bar-name">awa-tts + G2P</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 7.4%"></div></div>
+      <span class="bar-size">7.5 KB</span>
+    </div>
+  </section>
+
+  <footer class="footer">
+    完全オフライン・クライアントサイド推論（サーバー通信なし） · 24 kHz 16-bit Mono PCM · Apache-2.0<br>
+    Freestanding C++20 WebAssembly (<code>awa_tts.wasm</code> + <code>awa_g2p.wasm</code>) — Inspired by
+    <a href="https://github.com/satoru-net/kome-tts" target="_blank" rel="noopener">kome-tts</a>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const SR = 24000;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const mathEnv = {
+    env: {
+      js_sin: Math.sin,
+      js_cos: Math.cos,
+      js_exp: Math.exp,
+      js_log: Math.log,
+      js_log10: Math.log10,
+      js_pow: Math.pow,
+      js_floor: Math.floor,
+      js_round: Math.round,
+    }
+  };
+
+  let ttsMod = null;
+  let g2pMod = null;
+  let audioCtx = null;
+  let activeSrc = null;
+  let analyser = null;
+  let rafId = 0;
+  let lastPcm = null;
+  let loadedG2pKey = null;
+  let sizes = { ttsWasm: 0, g2pWasm: 0, voiceModel: 0, g2pModel: 0 };
+
+  const $ = (id) => document.getElementById(id);
+  const statusDot = $('statusDot');
+  const statusText = $('statusText');
+  const speakBtn = $('speakBtn');
+  const stopBtn = $('stopBtn');
+  const dlBtn = $('dlBtn');
+  const inputText = $('inputText');
+  const g2pMode = $('g2pMode');
+  const readingOut = $('readingOut');
+  const perfText = $('perfText');
+  const canvas = $('wave');
+  const ctx2d = canvas.getContext('2d');
+
+  function setStatus(text, state = 'loading') {
+    statusText.textContent = text;
+    statusDot.className = 'hud-dot' + (state === 'ready' ? ' ready' : state === 'err' ? ' err' : '');
+  }
+
+  function updateByteCards() {
+    $('voiceBytes').textContent = sizes.voiceModel.toLocaleString() + ' B';
+    const g2pSz = g2pMode.value === 'off' ? 0 : sizes.g2pModel;
+    $('g2pBytes').textContent = g2pSz ? (g2pSz.toLocaleString() + ' B') : '0 B (OFF)';
+    $('g2pSub').textContent = g2pSz
+      ? `${(g2pSz / 1024).toFixed(2)} KB — 漢字読み + アクセント`
+      : 'ひらがな・カタカナ直接入力';
+    const tot = sizes.ttsWasm + sizes.voiceModel + (g2pMode.value === 'off' ? 0 : (sizes.g2pWasm + sizes.g2pModel));
+    $('totalBytes').textContent = (tot / 1024).toFixed(1) + ' KB';
+  }
+
+  async function fetchBytes(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async function loadG2pModel(key) {
+    if (key === 'off') {
+      loadedG2pKey = 'off';
+      updateByteCards();
+      return;
+    }
+    const url = key === '6kb' ? './models/awa-g2p.ag2u' : './models/awa-g2p-5kb.ag2u';
+    const bytes = await fetchBytes(url);
+    sizes.g2pModel = bytes.length;
+    const ex = g2pMod.exports;
+    ex.wasm_reset_all();
+    const ptr = ex.wasm_alloc(bytes.length);
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    if (!ex.g2p_load(ptr, bytes.length)) throw new Error('G2P model load failed');
+    loadedG2pKey = key;
+    updateByteCards();
+  }
+
+  async function init() {
+    try {
+      setStatus('WASM エンジン & モデルを読み込み中...');
+      const [ttsWasmBytes, g2pWasmBytes, voiceBytes] = await Promise.all([
+        fetchBytes('./awa_tts.wasm'),
+        fetchBytes('./awa_g2p.wasm'),
+        fetchBytes('./models/awa-voice-2kb.k2fn'),
+      ]);
+      sizes.ttsWasm = ttsWasmBytes.length;
+      sizes.g2pWasm = g2pWasmBytes.length;
+      sizes.voiceModel = voiceBytes.length;
+
+      const [ttsInst, g2pInst] = await Promise.all([
+        WebAssembly.instantiate(ttsWasmBytes, mathEnv),
+        WebAssembly.instantiate(g2pWasmBytes, mathEnv),
+      ]);
+      ttsMod = ttsInst.instance;
+      g2pMod = g2pInst.instance;
+
+      // Load 2.0 KB acoustic model
+      const tex = ttsMod.exports;
+      tex.wasm_reset_all();
+      const vptr = tex.wasm_alloc(voiceBytes.length);
+      new Uint8Array(tex.memory.buffer, vptr, voiceBytes.length).set(voiceBytes);
+      if (!tex.tts_load(vptr, voiceBytes.length)) throw new Error('Acoustic model load failed');
+
+      // Load 5.5 KB standalone Kanji G2P model
+      await loadG2pModel(g2pMode.value);
+
+      speakBtn.disabled = false;
+      setStatus('準備完了 (オフライン WASM)', 'ready');
+      drawIdleBars();
+    } catch (e) {
+      console.error(e);
+      setStatus('読み込み失敗: ' + e.message, 'err');
+    }
+  }
+
+  function runG2p(text) {
+    if (g2pMode.value === 'off') return text;
+    const ex = g2pMod.exports;
+    ex.wasm_reset();
+    const u8 = enc.encode(text);
+    const ptr = ex.wasm_alloc(u8.length + 1);
+    const mem = new Uint8Array(ex.memory.buffer);
+    mem.set(u8, ptr);
+    mem[ptr + u8.length] = 0;
+    const outLen = ex.g2p_convert(ptr);
+    if (outLen <= 0) return text;
+    const outPtr = ex.g2p_out_ptr();
+    return dec.decode(new Uint8Array(ex.memory.buffer, outPtr, outLen));
+  }
+
+  function runTts(reading) {
+    const ex = ttsMod.exports;
+    ex.wasm_reset();
+    const u8 = enc.encode(reading);
+    const ptr = ex.wasm_alloc(u8.length + 1);
+    const mem = new Uint8Array(ex.memory.buffer);
+    mem.set(u8, ptr);
+    mem[ptr + u8.length] = 0;
+    const nSamp = ex.tts_synth(ptr);
+    if (nSamp <= 0) return null;
+    const pcmPtr = ex.tts_pcm_ptr();
+    // Copy out of WASM linear memory before next reset
+    return new Float32Array(ex.memory.buffer, pcmPtr, nSamp).slice();
+  }
+
+  function drawBars(values, active = false) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 800;
+    const h = canvas.clientHeight || 116;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    ctx2d.save();
+    ctx2d.scale(dpr, dpr);
+    ctx2d.clearRect(0, 0, w, h);
+
+    const n = values.length;
+    const gap = 4;
+    const bw = Math.max(3, (w - gap * (n - 1)) / n);
+    const totalW = n * bw + (n - 1) * gap;
+    const x0 = (w - totalW) * 0.5;
+    const cy = h * 0.5;
+    const maxH = h * 0.44;
+
+    for (let i = 0; i < n; i++) {
+      const v = Math.max(0.05, Math.min(1, values[i]));
+      const bh = v * maxH * 2;
+      const x = x0 + i * (bw + gap);
+      const y = cy - bh * 0.5;
+      ctx2d.fillStyle = active ? '#e5c365' : 'rgba(229, 195, 101, 0.35)';
+      ctx2d.beginPath();
+      ctx2d.roundRect(x, y, bw, bh, bw * 0.5);
+      ctx2d.fill();
+    }
+    ctx2d.restore();
+  }
+
+  function drawIdleBars() {
+    const n = 48;
+    const vals = new Float32Array(n);
+    if (lastPcm && lastPcm.length > 0) {
+      const step = Math.floor(lastPcm.length / n);
+      for (let i = 0; i < n; i++) {
+        let pk = 0;
+        const s = i * step;
+        const e = Math.min(lastPcm.length, s + step);
+        for (let j = s; j < e; j++) {
+          const a = Math.abs(lastPcm[j]);
+          if (a > pk) pk = a;
+        }
+        vals[i] = Math.max(0.06, Math.pow(pk, 0.72));
+      }
+      drawBars(vals, false);
+    } else {
+      for (let i = 0; i < n; i++) {
+        const d = Math.abs(i - (n - 1) / 2) / (n / 2);
+        vals[i] = 0.08 + 0.14 * (1 - d * d);
+      }
+      drawBars(vals, false);
+    }
+  }
+
+  function stopPlayback() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (activeSrc) {
+      try { activeSrc.stop(); } catch (_) {}
+      activeSrc.disconnect();
+      activeSrc = null;
+    }
+    stopBtn.disabled = true;
+    drawIdleBars();
+  }
+
+  function playPcm(pcm) {
+    stopPlayback();
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+
+    const buf = audioCtx.createBuffer(1, pcm.length, SR);
+    buf.getChannelData(0).set(pcm);
+
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    const td = new Float32Array(analyser.fftSize);
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(analyser);
+    analyser.connect(audioCtx.destination);
+    activeSrc = src;
+    stopBtn.disabled = false;
+
+    const nBars = 48;
+    const smooth = new Float32Array(nBars);
+    const loop = () => {
+      if (!activeSrc) return;
+      analyser.getFloatTimeDomainData(td);
+      let rms = 0;
+      for (let i = 0; i < td.length; i++) rms += td[i] * td[i];
+      rms = Math.sqrt(rms / td.length);
+      const level = Math.min(1, rms * 4.4);
+      const half = nBars / 2;
+      for (let i = 0; i < nBars; i++) {
+        const dist = Math.abs(i - (nBars - 1) / 2) / half;
+        const bin = Math.floor(Math.abs(i - half) * (td.length / nBars));
+        const tap = Math.abs(td[bin % td.length]) * 2.2;
+        const env = Math.max(0.06, (level * 0.72 + tap * 0.38) * (1.0 - 0.58 * dist * dist));
+        smooth[i] = smooth[i] * 0.45 + env * 0.55;
+      }
+      drawBars(smooth, true);
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+
+    src.onended = () => {
+      if (activeSrc === src) {
+        activeSrc = null;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        stopBtn.disabled = true;
+        drawIdleBars();
+      }
+    };
+    src.start();
+  }
+
+  function encodeWav(pcm) {
+    const dataLen = pcm.length * 2;
+    const ab = new ArrayBuffer(44 + dataLen);
+    const dv = new DataView(ab);
+    const ws = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+    ws(0, 'RIFF'); dv.setUint32(4, 36 + dataLen, true); ws(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, SR, true); dv.setUint32(28, SR * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    ws(36, 'data'); dv.setUint32(40, dataLen, true);
+    for (let i = 0; i < pcm.length; i++) {
+      const v = Math.max(-1, Math.min(1, pcm[i]));
+      dv.setInt16(44 + i * 2, Math.round(v * 32767), true);
+    }
+    return new Blob([ab], { type: 'audio/wav' });
+  }
+
+  async function synthesizeAndPlay() {
+    const raw = inputText.value.trim();
+    if (!raw || !ttsMod) return;
+    if (loadedG2pKey !== g2pMode.value) {
+      setStatus('G2P モデル切替中...');
+      await loadG2pModel(g2pMode.value);
+      setStatus('準備完了 (オフライン WASM)', 'ready');
+    }
+    const t0 = performance.now();
+    const reading = runG2p(raw);
+    const t1 = performance.now();
+    readingOut.textContent = reading;
+    const pcm = runTts(reading);
+    const t2 = performance.now();
+    if (!pcm || pcm.length === 0) {
+      perfText.textContent = '音声合成に失敗しました（入力文字を確認してください）';
+      return;
+    }
+    lastPcm = pcm;
+    dlBtn.disabled = false;
+    const durSec = pcm.length / SR;
+    const totalMs = t2 - t0;
+    const g2pMs = t1 - t0;
+    const ttsMs = t2 - t1;
+    const rtf = (totalMs / 1000) / durSec;
+    perfText.innerHTML =
+      `G2P <strong>${g2pMs.toFixed(1)} ms</strong> · TTS <strong>${ttsMs.toFixed(0)} ms</strong> · 音声 <strong>${durSec.toFixed(2)}s</strong> (RTF ${rtf.toFixed(3)}x)`;
+    playPcm(pcm);
+  }
+
+  speakBtn.addEventListener('click', synthesizeAndPlay);
+  stopBtn.addEventListener('click', stopPlayback);
+  dlBtn.addEventListener('click', () => {
+    if (!lastPcm) return;
+    const blob = encodeWav(lastPcm);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'awa-tts.wav';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+  g2pMode.addEventListener('change', async () => {
+    if (!g2pMod) return;
+    try {
+      await loadG2pModel(g2pMode.value);
+    } catch (e) {
+      setStatus('G2P 切替エラー: ' + e.message, 'err');
+    }
+  });
+  $('presets').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-text]');
+    if (!btn) return;
+    inputText.value = btn.dataset.text;
+    if (!speakBtn.disabled) synthesizeAndPlay();
+  });
+  inputText.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!speakBtn.disabled) synthesizeAndPlay();
+    }
+  });
+  window.addEventListener('resize', () => { if (!activeSrc) drawIdleBars(); });
+
+  init();
+})();
+</script>
+</body>
+</html>
