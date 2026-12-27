@@ -72,6 +72,31 @@
     font-size: 12.5px;
     color: var(--muted);
   }
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .gh-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--text);
+    text-decoration: none;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+  .gh-link:hover {
+    background: var(--gold-soft);
+    border-color: rgba(229, 195, 101, 0.48);
+    color: var(--gold-bright);
+  }
   .hud-dot {
     width: 8px;
     height: 8px;
@@ -374,9 +399,17 @@
         <div class="brand-sub">2 KB 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
       </div>
     </div>
-    <div class="hud-pill">
-      <span id="statusDot" class="hud-dot"></span>
-      <span id="statusText">WASM + モデルを読み込み中...</span>
+    <div class="top-right">
+      <div class="hud-pill">
+        <span id="statusDot" class="hud-dot"></span>
+        <span id="statusText">WASM + モデルを読み込み中...</span>
+      </div>
+      <a class="gh-link" href="https://github.com/sizumita/awa-tts" target="_blank" rel="noopener">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
     </div>
   </header>
 
@@ -393,7 +426,7 @@
     </div>
     <div class="stat-card">
       <div class="stat-label">ブラウザ総ダウンロード</div>
-      <div class="stat-val" id="totalBytes">44.1 KB</div>
+      <div class="stat-val" id="totalBytes">49.0 KB</div>
       <div class="stat-sub">WASM 2エンジン + AIモデル合計</div>
     </div>
   </section>
@@ -404,7 +437,7 @@
       <button class="chip" data-text="明日の天気は晴れです。">明日の天気</button>
       <button class="chip" data-text="日本の小さな音声合成モデルです。">2KB自己紹介</button>
       <button class="chip" data-text="漢字の読み方も、小さなモデルで変換しています。">漢字G2P紹介</button>
-      <button class="chip" data-text="あわてぃーてぃーえすは、オフラインでも動きます。">オフライン動作</button>
+      <button class="chip" data-text="awa-ttsは2.0KBの日本語TTSです。Hello world!">英字・ローマ字混在</button>
     </div>
 
     <textarea id="inputText" placeholder="日本語テキストを入力（漢字・ひらがな・カタカナ・句読点対応）">おはようございます。今日もいい天気ですね。</textarea>
@@ -467,6 +500,7 @@
 
   <footer class="footer">
     完全オフライン・クライアントサイド推論（サーバー通信なし） · 24 kHz 16-bit Mono PCM · Apache-2.0<br>
+    <a href="https://github.com/sizumita/awa-tts" target="_blank" rel="noopener">github.com/sizumita/awa-tts</a> ·
     Freestanding C++20 WebAssembly (<code>awa_tts.wasm</code> + <code>awa_g2p.wasm</code>) — Inspired by
     <a href="https://github.com/satoru-net/kome-tts" target="_blank" rel="noopener">kome-tts</a>
   </footer>
