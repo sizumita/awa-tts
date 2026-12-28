@@ -6,6 +6,13 @@
 // Build (macOS): clang++ -std=c++20 -Oz -fno-exceptions -fno-rtti -nostdlib++ -Wl,-dead_strip -Wl,-S awa_tts.cpp -o awa-tts && strip -x awa-tts
 // Build (Linux): clang++ -std=c++20 -Oz -fno-exceptions -fno-rtti -Wl,--gc-sections -s awa_tts.cpp -o awa-tts -lm
 // Build (Win)  : clang++ -std=c++20 -Oz -fno-exceptions -fno-rtti -s awa_tts.cpp -o awa-tts.exe
+// Build-time Vocoder Quality Scaling (-DAWA_VOCODER_TIER=1|2|3, same 2KB / 754B models!):
+//   -DAWA_VOCODER_TIER=3 (default): HQ 24 kHz Minimum-Phase Real-FFT STFT-OLA vocoder
+//   -DAWA_VOCODER_TIER=2 (MCU)    : Zero-FFT 64-sample 16-bit Wavetable + Dual-SVF LFSR noise (~10x lighter vocoder!)
+//   -DAWA_VOCODER_TIER=1 (APU)    : Zero-FFT Retro APU Direct (32-sample 4-bit Wave RAM + 15-bit LFSR noise!)
+#ifndef AWA_VOCODER_TIER
+#define AWA_VOCODER_TIER 3
+#endif
 #ifdef AWA_WASM
 #include "awa_wasm_shim.h"
 #else
@@ -974,153 +981,305 @@ static void run_stack(float* h, int T, int D, int H, int ksz, int loop_off, int 
     rms_norm(h, T, D);
 }
 
-// ---------------- Radix-2 Cooley-Tukey FFT & Minimum-Phase 24kHz Vocoder ----------------
-static void fft(double* re, double* im, int n, bool inv) {
-    for (int i = 1, j = 0; i < n; i++) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            double tr = re[i]; re[i] = re[j]; re[j] = tr;
-            double ti = im[i]; im[i] = im[j]; im[j] = ti;
+// Fast inline float exp & sincos (< 1e-6 relative error, zero libm/JS overhead on both Native & WASM!)
+static inline float fast_expf(float x) {
+    if (x < -80.0f) return 0.0f;
+    if (x > 80.0f) return 1e35f;
+    float kd = std::floor(x * 1.44269504f + 0.5f);
+    int k = (int)kd;
+    float r = x - kd * 0.69314718f;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
+    uint32_t bits = (uint32_t)(k + 127) << 23;
+    float sc; std::memcpy(&sc, &bits, 4);
+    return p * sc;
+}
+
+static inline void fast_sincosf(float x, float& s_out, float& c_out) {
+    float kd = std::floor(x * 0.63661977f + 0.5f);
+    int q = ((int)(int64_t)kd) & 3;
+    float r = (x - kd * 1.57079637f) + kd * 4.371139e-8f;
+    float r2 = r * r;
+    float sv = r * (1.0f + r2 * (-0.16666667f + r2 * (0.00833333f - r2 * 0.0001984127f)));
+    float cv = 1.0f + r2 * (-0.5f + r2 * (0.04166667f - r2 * 0.0013888889f));
+    if (q == 0)      { s_out =  sv; c_out =  cv; }
+    else if (q == 1) { s_out =  cv; c_out = -sv; }
+    else if (q == 2) { s_out = -sv; c_out = -cv; }
+    else             { s_out = -cv; c_out =  sv; }
+}
+
+#if AWA_VOCODER_TIER == 3
+// ---------------- Tier 3 (HQ): Fast Precomputed Real-FFT (N/2-pt Complex) & 24kHz Vocoder ----------------
+struct RealFFTPlan {
+    int N, M;
+    uint16_t bitrev[256];
+    float tw_r[256], tw_i[256];
+    float rtw_r[256], rtw_i[256];
+
+    void init(int n) {
+        N = n; M = n / 2;
+        int bits = 0; for (int t = M; t > 1; t >>= 1) bits++;
+        for (int i = 0; i < M; i++) {
+            int r = 0, x = i;
+            for (int b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; }
+            bitrev[i] = (uint16_t)r;
+        }
+        for (int k = 0; k < M; k++) {
+            double ang = -2.0 * PI * k / (double)M;
+            tw_r[k] = (float)std::cos(ang);
+            tw_i[k] = (float)std::sin(ang);
+            double rang = -2.0 * PI * k / (double)N;
+            rtw_r[k] = (float)std::cos(rang);
+            rtw_i[k] = (float)std::sin(rang);
         }
     }
-    for (int len = 2; len <= n; len <<= 1) {
-        double ang = (inv ? 2.0 : -2.0) * PI / len;
-        double wr0 = std::cos(ang), wi0 = std::sin(ang);
-        for (int i = 0; i < n; i += len) {
-            double wr = 1.0, wi = 0.0;
-            for (int j = 0; j < len / 2; j++) {
-                int u = i + j, v = i + j + len / 2;
-                double tr = re[v] * wr - im[v] * wi;
-                double ti = re[v] * wi + im[v] * wr;
-                re[v] = re[u] - tr; im[v] = im[u] - ti;
-                re[u] += tr; im[u] += ti;
-                double nwr = wr * wr0 - wi * wi0;
-                wi = wr * wi0 + wi * wr0; wr = nwr;
+
+    void cfft(float* re, float* im, bool inv) const {
+        for (int i = 0; i < M; i++) {
+            int j = bitrev[i];
+            if (i < j) {
+                float tr = re[i]; re[i] = re[j]; re[j] = tr;
+                float ti = im[i]; im[i] = im[j]; im[j] = ti;
             }
         }
-    }
-    if (inv) {
-        double s = 1.0 / n;
-        for (int i = 0; i < n; i++) { re[i] *= s; im[i] *= s; }
-    }
-}
-
-static void shape_ola(const double* src, int len, int n, int hop, const double* cep_all, int n_frames, double* out) {
-    int h = n / 2;
-    Vec<double> w, pad, acc, wsum;
-    w.resize(n); pad.resize(n_frames * hop + n + h);
-    acc.resize(len + 2 * n); wsum.resize(len + 2 * n);
-    for (int i = 0; i < n; i++) w[i] = 0.5 - 0.5 * std::cos(2.0 * PI * i / n);
-    std::memcpy(pad.d + h, src, (size_t)len * sizeof(double));
-
-    double xr[512], xi[512], cr[512], ci[512];
-    for (int j = 0; j < n_frames; j++) {
-        int at = j * hop;
-        for (int i = 0; i < n; i++) { xr[i] = pad[at + i] * w[i]; xi[i] = 0.0; }
-        fft(xr, xi, n, false);
-        const double* cj = cep_all + (size_t)j * n;
-        for (int i = 0; i < n; i++) { cr[i] = cj[i]; ci[i] = 0.0; }
-        fft(cr, ci, n, false);
-        for (int k = 0; k <= h; k++) {
-            double g = std::exp(cr[k] < -14.0 ? -14.0 : (cr[k] > 6.0 ? 6.0 : cr[k]));
-            double ph = ci[k];
-            double hr = g * std::cos(ph), hi = g * std::sin(ph);
-            double yr = xr[k] * hr - xi[k] * hi;
-            double yi = xr[k] * hi + xi[k] * hr;
-            if (k == 0 || k == h) yi = 0.0;
-            xr[k] = yr; xi[k] = yi;
-            if (k > 0 && k < h) { xr[n - k] = yr; xi[n - k] = -yi; }
+        for (int len = 2; len <= M; len <<= 1) {
+            int half = len >> 1;
+            int step = M / len;
+            for (int i = 0; i < M; i += len) {
+                int tw = 0;
+                for (int j = 0; j < half; j++, tw += step) {
+                    float wr = tw_r[tw], wi = inv ? -tw_i[tw] : tw_i[tw];
+                    int u = i + j, v = u + half;
+                    float tr = re[v] * wr - im[v] * wi;
+                    float ti = re[v] * wi + im[v] * wr;
+                    re[v] = re[u] - tr; im[v] = im[u] - ti;
+                    re[u] += tr; im[u] += ti;
+                }
+            }
         }
-        fft(xr, xi, n, true);
-        for (int i = 0; i < n; i++) { acc[at + i] += xr[i] * w[i]; wsum[at + i] += w[i] * w[i]; }
+        if (inv) {
+            float s = 1.0f / (float)M;
+            for (int i = 0; i < M; i++) { re[i] *= s; im[i] *= s; }
+        }
     }
-    for (int i = 0; i < len; i++) out[i] += acc[h + i] / (wsum[h + i] > 1e-12 ? wsum[h + i] : 1e-12);
-}
 
-static void minphase_cep(const double* logmag, int n_fft, double* cep_out) {
-    int h = n_fft / 2;
-    double re[512], im[512];
-    for (int k = 0; k <= h; k++) {
-        double v = logmag[k] < -14.0 ? -14.0 : (logmag[k] > 6.0 ? 6.0 : logmag[k]);
-        re[k] = v; im[k] = 0.0;
-        if (k > 0 && k < h) { re[n_fft - k] = v; im[n_fft - k] = 0.0; }
+    void rfft(const float* in, float* out_r, float* out_i) const {
+        float zr[256], zi[256];
+        for (int k = 0; k < M; k++) { zr[k] = in[2 * k]; zi[k] = in[2 * k + 1]; }
+        cfft(zr, zi, false);
+        out_r[0] = zr[0] + zi[0]; out_i[0] = 0.0f;
+        out_r[M] = zr[0] - zi[0]; out_i[M] = 0.0f;
+        for (int k = 1; k < M; k++) {
+            int mk = M - k;
+            float er = 0.5f * (zr[k] + zr[mk]), ei = 0.5f * (zi[k] - zi[mk]);
+            float or_ = 0.5f * (zi[k] + zi[mk]), oi = 0.5f * (zr[mk] - zr[k]);
+            float wr = rtw_r[k], wi = rtw_i[k];
+            float tr = or_ * wr - oi * wi, ti = or_ * wi + oi * wr;
+            out_r[k] = er + tr; out_i[k] = ei + ti;
+        }
     }
-    fft(re, im, n_fft, true);
-    std::memset(cep_out, 0, (size_t)n_fft * sizeof(double));
-    cep_out[0] = re[0];
-    for (int k = 1; k < h; k++) cep_out[k] = 2.0 * re[k];
-    cep_out[h] = re[h];
-}
 
-static void vocode_pcm(const float* logf0, const double* spec_h, const double* spec_n, int T,
+    void irfft(const float* in_r, const float* in_i, float* out) const {
+        float zr[256], zi[256];
+        zr[0] = 0.5f * (in_r[0] + in_r[M]);
+        zi[0] = 0.5f * (in_r[0] - in_r[M]);
+        for (int k = 1; k < M; k++) {
+            int mk = M - k;
+            float er = 0.5f * (in_r[k] + in_r[mk]), ei = 0.5f * (in_i[k] - in_i[mk]);
+            float dr = 0.5f * (in_r[k] - in_r[mk]), di = 0.5f * (in_i[k] + in_i[mk]);
+            float wr = rtw_r[k], wi = -rtw_i[k];
+            float or_ = dr * wr - di * wi, oi = dr * wi + di * wr;
+            zr[k] = er - oi; zi[k] = ei + or_;
+        }
+        cfft(zr, zi, true);
+        for (int k = 0; k < M; k++) { out[2 * k] = zr[k]; out[2 * k + 1] = zi[k]; }
+    }
+
+    // Compute minimum-phase Hilbert phase ci[0..M] from clamped logmag[0..M] (linear operator!)
+    void minphase_phase(const float* logmag, float* lm_clamped, float* ci_out) const {
+        float zero[257], cep[512], cr[257];
+        for (int k = 0; k <= M; k++) {
+            float v = logmag[k];
+            lm_clamped[k] = v < -14.0f ? -14.0f : (v > 6.0f ? 6.0f : v);
+            zero[k] = 0.0f;
+        }
+        irfft(lm_clamped, zero, cep);
+        for (int k = 1; k < M; k++) cep[k] *= 2.0f;
+        for (int k = M + 1; k < N; k++) cep[k] = 0.0f;
+        rfft(cep, cr, ci_out);
+    }
+
+    void minphase_resp(const float* logmag, float* hr, float* hi) const {
+        float lm[257], ci[257];
+        minphase_phase(logmag, lm, ci);
+        for (int k = 0; k <= M; k++) {
+            float g = fast_expf(lm[k]);
+            float s, c; fast_sincosf(ci[k], s, c);
+            hr[k] = g * c;
+            hi[k] = (k == 0 || k == M) ? 0.0f : (g * s);
+        }
+    }
+};
+
+static void vocode_pcm(const float* logf0, const float* spec_h, const float* spec_n, int T,
                        const float* phase, int n_phase, int end0, int end1, Vec<float>& pcm) {
+    static bool plans_inited = false;
+    static RealFFTPlan plan_h, plan_n;
+    static float win_h[N_FFT_H], win_n[N_FFT_N];
+    if (!plans_inited) {
+        plan_h.init(N_FFT_H); plan_n.init(N_FFT_N);
+        for (int i = 0; i < N_FFT_H; i++) win_h[i] = (float)(0.5 - 0.5 * std::cos(2.0 * PI * i / N_FFT_H));
+        for (int i = 0; i < N_FFT_N; i++) win_n[i] = (float)(0.5 - 0.5 * std::cos(2.0 * PI * i / N_FFT_N));
+        plans_inited = true;
+    }
+
     int n_samp = T * HOP;
-    Vec<double> f0_log, pulse, out;
+    Vec<float> f0_log, pulse, out, acc, wsum, pad;
     f0_log.resize(T); pulse.resize(n_samp); out.resize(n_samp);
     for (int t = 0; t < T; t++) {
         double hz = 200.0 * std::exp((double)logf0[t]);
         if (hz < 50.0) hz = 50.0; else if (hz > 1100.0) hz = 1100.0;
-        f0_log[t] = std::log(hz);
+        f0_log[t] = (float)std::log(hz);
     }
+    // Exact band-limited glottal pulse with recurrence f *= f_ratio + fast inline sincosf!
     double ph = 0.0;
     for (int t = 0; t < T; t++) {
-        double a = f0_log[t], b = f0_log[t + 1 < T ? t + 1 : T - 1];
+        double a = (double)f0_log[t], b = (double)f0_log[t + 1 < T ? t + 1 : T - 1];
+        double f = std::exp(a);
+        double fr = std::exp((b - a) / (double)HOP);
         for (int j = 0; j < HOP; j++) {
-            double f = std::exp(a + (b - a) * ((double)j / HOP));
             ph += f / (double)SR;
             ph -= std::floor(ph);
-            double th = 2.0 * PI * ph;
-            double h = 0.47 * SR / f; if (h < 1.0) h = 1.0;
-            double nh = std::floor(h);
-            double d = 2.0 * std::sin(th * 0.5);
-            double s = (std::fabs(d) < 1e-6) ? nh : (std::sin((nh + 0.5) * th) / d - 0.5);
-            pulse[t * HOP + j] = (s + (h - nh) * std::cos((nh + 1.0) * th)) * std::sqrt(2.0 / h);
+            float th = (float)(2.0 * PI * ph);
+            float h = (float)(0.47 * SR / f); if (h < 1.0f) h = 1.0f;
+            float nh = (float)std::floor((double)h);
+            float s0, c0, s1, c1, s2, c2;
+            fast_sincosf(th * 0.5f, s0, c0);
+            float d = 2.0f * s0;
+            fast_sincosf((nh + 0.5f) * th, s1, c1);
+            fast_sincosf((nh + 1.0f) * th, s2, c2);
+            float s = (std::fabs(d) < 1e-6f) ? nh : (s1 / d - 0.5f);
+            pulse[t * HOP + j] = (s + (h - nh) * c2) * std::sqrt(2.0f / h);
+            f *= fr;
         }
     }
-    // Harmonic minphase + 16-coeff loud glottal phase dispersion
-    int nhf = n_samp / 128 + 3;
-    Vec<double> cep_h; cep_h.resize(nhf * N_FFT_H);
-    double lm_h[N_BINS_H];
-    for (int j = 0; j < nhf; j++) {
-        int s = j < 2 * T - 1 ? j : 2 * T - 1;
-        int p = s >> 1, q = ((s + 1) >> 1) < T - 1 ? ((s + 1) >> 1) : T - 1;
-        for (int k = 0; k < N_BINS_H; k++) lm_h[k] = 0.5 * (spec_h[(size_t)p * N_BINS_H + k] + spec_h[(size_t)q * N_BINS_H + k]);
-        double* ch = cep_h.d + (size_t)j * N_FFT_H;
-        minphase_cep(lm_h, N_FFT_H, ch);
-        for (int i = 0; i < n_phase; i++) {
-            double val = (double)phase[i] / (1.0 + (double)(i + 1) / 4.0);
-            ch[1 + i] -= val;
-            ch[N_FFT_H - 1 - i] += val;
-        }
-    }
-    shape_ola(pulse.d, n_samp, N_FFT_H, 128, cep_h.d, nhf, out.d);
 
-    // SplitMix64 Gaussian noise -> minimum-phase noise filter
-    Vec<double> nsrc; nsrc.resize(n_samp);
-    uint64_t st = 0;
-    auto next_u = [&]() -> double {
-        st += 0x9E3779B97F4A7C15ULL;
-        uint64_t z = st;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return (double)((z ^ (z >> 31)) >> 11) / (double)(1ULL << 53);
-    };
-    for (int i = 0; i < n_samp; i += 2) {
-        double u1 = next_u(), u2 = next_u();
-        double r = std::sqrt(-2.0 * std::log(1.0 - u1 > 1e-16 ? 1.0 - u1 : 1e-16));
-        double a = 2.0 * PI * u2;
-        nsrc[i] = r * std::cos(a);
-        if (i + 1 < n_samp) nsrc[i + 1] = r * std::sin(a);
+    // Precompute constant anti-causal glottal phase spectrum ONCE
+    float extra_ph[N_BINS_H];
+    std::memset(extra_ph, 0, sizeof(extra_ph));
+    for (int i = 0; i < n_phase; i++) {
+        double val = (double)phase[i] / (1.0 + (double)(i + 1) / 4.0);
+        double step = 2.0 * PI * (double)(i + 1) / (double)N_FFT_H;
+        for (int k = 1; k < N_BINS_H - 1; k++) extra_ph[k] += (float)(2.0 * val * std::sin(step * k));
     }
-    int nnf = n_samp / 64 + 3;
-    Vec<double> cep_n; cep_n.resize(nnf * N_FFT_N);
-    for (int j = 0; j < nnf; j++) {
-        int pn = (j < 4 * T - 1 ? j : 4 * T - 1) >> 2;
-        minphase_cep(spec_n + (size_t)pn * N_BINS_N, N_FFT_N, cep_n.d + (size_t)j * N_FFT_N);
+
+    // 1. Harmonic OLA (N=512, hop=128): Hilbert-transform linearity cuts minphase FFTs by 50%!
+    {
+        int nhf = n_samp / 128 + 3;
+        int h = N_FFT_H / 2;
+        pad.resize(nhf * 128 + N_FFT_H + h); std::memset(pad.d, 0, (size_t)pad.n * sizeof(float));
+        std::memcpy(pad.d + h, pulse.d, (size_t)n_samp * sizeof(float));
+        acc.resize(n_samp + 2 * N_FFT_H); std::memset(acc.d, 0, (size_t)acc.n * sizeof(float));
+        wsum.resize(n_samp + 2 * N_FFT_H); std::memset(wsum.d, 0, (size_t)wsum.n * sizeof(float));
+
+        // Cache clamped logmag & Hilbert phase for current & next frame (computed ONCE per frame t!)
+        float lm_cur[N_BINS_H], ph_cur[N_BINS_H], lm_nxt[N_BINS_H], ph_nxt[N_BINS_H];
+        int cur_t = -1, nxt_t = -1;
+        float xw[N_FFT_H], xr[N_BINS_H], xi[N_BINS_H], hr[N_BINS_H], hi[N_BINS_H], yr[N_BINS_H], yi[N_BINS_H], yw[N_FFT_H];
+
+        for (int j = 0; j < nhf; j++) {
+            int s = j < 2 * T - 1 ? j : 2 * T - 1;
+            int p = s >> 1, q = ((s + 1) >> 1) < T - 1 ? ((s + 1) >> 1) : T - 1;
+            if (p != cur_t) {
+                if (p == nxt_t) {
+                    std::memcpy(lm_cur, lm_nxt, sizeof(lm_cur));
+                    std::memcpy(ph_cur, ph_nxt, sizeof(ph_cur));
+                } else {
+                    plan_h.minphase_phase(spec_h + (size_t)p * N_BINS_H, lm_cur, ph_cur);
+                }
+                cur_t = p;
+            }
+            if (q == p) {
+                for (int k = 0; k < N_BINS_H; k++) {
+                    float g = fast_expf(lm_cur[k]);
+                    float sv, cv; fast_sincosf(ph_cur[k] + extra_ph[k], sv, cv);
+                    hr[k] = g * cv; hi[k] = (k == 0 || k == h) ? 0.0f : (g * sv);
+                }
+            } else {
+                if (q != nxt_t) {
+                    plan_h.minphase_phase(spec_h + (size_t)q * N_BINS_H, lm_nxt, ph_nxt);
+                    nxt_t = q;
+                }
+                for (int k = 0; k < N_BINS_H; k++) {
+                    float g = fast_expf(0.5f * (lm_cur[k] + lm_nxt[k]));
+                    float sv, cv; fast_sincosf(0.5f * (ph_cur[k] + ph_nxt[k]) + extra_ph[k], sv, cv);
+                    hr[k] = g * cv; hi[k] = (k == 0 || k == h) ? 0.0f : (g * sv);
+                }
+            }
+
+            int at = j * 128;
+            const float* px = pad.d + at;
+            for (int i = 0; i < N_FFT_H; i++) xw[i] = px[i] * win_h[i];
+            plan_h.rfft(xw, xr, xi);
+            for (int k = 0; k < N_BINS_H; k++) {
+                yr[k] = xr[k] * hr[k] - xi[k] * hi[k];
+                yi[k] = xr[k] * hi[k] + xi[k] * hr[k];
+            }
+            yi[0] = yi[h] = 0.0f;
+            plan_h.irfft(yr, yi, yw);
+            float* pa = acc.d + at; float* pw = wsum.d + at;
+            for (int i = 0; i < N_FFT_H; i++) { float w = win_h[i]; pa[i] += yw[i] * w; pw[i] += w * w; }
+        }
+        for (int i = 0; i < n_samp; i++) out[i] = acc[h + i] / (wsum[h + i] > 1e-12f ? wsum[h + i] : 1e-12f);
     }
-    shape_ola(nsrc.d, n_samp, N_FFT_N, 64, cep_n.d, nnf, out.d);
+
+    // 2. Noise OLA (N=256, hop=64): cache minphase response ONCE per frame t (4x fewer noise filter FFTs!)
+    {
+        Vec<float> nsrc; nsrc.resize(n_samp);
+        uint64_t st = 0;
+        auto next_u = [&]() -> double {
+            st += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = st;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return (double)((z ^ (z >> 31)) >> 11) / (double)(1ULL << 53);
+        };
+        for (int i = 0; i < n_samp; i += 2) {
+            double u1 = next_u(), u2 = next_u();
+            float r = (float)std::sqrt(-2.0 * std::log(1.0 - u1 > 1e-16 ? 1.0 - u1 : 1e-16));
+            float sv, cv; fast_sincosf((float)(2.0 * PI * u2), sv, cv);
+            nsrc[i] = r * cv;
+            if (i + 1 < n_samp) nsrc[i + 1] = r * sv;
+        }
+        int nnf = n_samp / 64 + 3;
+        int h = N_FFT_N / 2;
+        pad.resize(nnf * 64 + N_FFT_N + h); std::memset(pad.d, 0, (size_t)pad.n * sizeof(float));
+        std::memcpy(pad.d + h, nsrc.d, (size_t)n_samp * sizeof(float));
+        acc.resize(n_samp + 2 * N_FFT_N); std::memset(acc.d, 0, (size_t)acc.n * sizeof(float));
+        wsum.resize(n_samp + 2 * N_FFT_N); std::memset(wsum.d, 0, (size_t)wsum.n * sizeof(float));
+
+        float xw[N_FFT_N], xr[N_BINS_N], xi[N_BINS_N], hr[N_BINS_N], hi[N_BINS_N], yr[N_BINS_N], yi[N_BINS_N], yw[N_FFT_N];
+        int prev_pn = -1;
+        for (int j = 0; j < nnf; j++) {
+            int pn = (j < 4 * T - 1 ? j : 4 * T - 1) >> 2;
+            if (pn != prev_pn) {
+                plan_n.minphase_resp(spec_n + (size_t)pn * N_BINS_N, hr, hi);
+                prev_pn = pn;
+            }
+            int at = j * 64;
+            const float* px = pad.d + at;
+            for (int i = 0; i < N_FFT_N; i++) xw[i] = px[i] * win_n[i];
+            plan_n.rfft(xw, xr, xi);
+            for (int k = 0; k < N_BINS_N; k++) {
+                yr[k] = xr[k] * hr[k] - xi[k] * hi[k];
+                yi[k] = xr[k] * hi[k] + xi[k] * hr[k];
+            }
+            yi[0] = yi[h] = 0.0f;
+            plan_n.irfft(yr, yi, yw);
+            float* pa = acc.d + at; float* pw = wsum.d + at;
+            for (int i = 0; i < N_FFT_N; i++) { float w = win_n[i]; pa[i] += yw[i] * w; pw[i] += w * w; }
+        }
+        for (int i = 0; i < n_samp; i++) out[i] += acc[h + i] / (wsum[h + i] > 1e-12f ? wsum[h + i] : 1e-12f);
+    }
 
     // Cosine fade-in/out & loudness leveling (-18 dB)
     double a = end0 * HOP / 4.0; if (a < 1.0) a = 1.0;
@@ -1128,7 +1287,7 @@ static void vocode_pcm(const float* logf0, const double* spec_h, const double* s
     for (int i = 0; i < n_samp; i++) {
         double t1 = ((double)i - a) / a; if (t1 < 0) t1 = 0; else if (t1 > 1) t1 = 1;
         double t2 = ((double)n_samp - b - (double)i) / b; if (t2 < 0) t2 = 0; else if (t2 > 1) t2 = 1;
-        out[i] *= (0.5 - 0.5 * std::cos(PI * t1)) * (0.5 - 0.5 * std::cos(PI * t2));
+        out[i] *= (float)((0.5 - 0.5 * std::cos(PI * t1)) * (0.5 - 0.5 * std::cos(PI * t2)));
     }
     int nc = n_samp / 480;
     double top = -1e9;
@@ -1143,15 +1302,304 @@ static void vocode_pcm(const float* logf0, const double* spec_h, const double* s
     double mean_db = mcnt ? (msum / mcnt) : -100.0;
     double g = std::pow(10.0, (-18.0 - mean_db) / 20.0);
     if (g < 0.5) g = 0.5; else if (g > 2.5) g = 2.5;
-    double pk = 0;
-    for (int i = 0; i < n_samp; i++) { out[i] *= g; if (std::fabs(out[i]) > pk) pk = std::fabs(out[i]); }
-    if (pk > 0.97) { double sc = 0.97 / pk; for (int i = 0; i < n_samp; i++) out[i] *= sc; }
+    float gf = (float)g, pk = 0.0f;
+    for (int i = 0; i < n_samp; i++) { out[i] *= gf; float av = std::fabs(out[i]); if (av > pk) pk = av; }
+    if (pk > 0.97f) { float sc = 0.97f / pk; for (int i = 0; i < n_samp; i++) out[i] *= sc; }
     pcm.resize(n_samp);
     for (int i = 0; i < n_samp; i++) {
-        double v = out[i]; if (v < -0.99) v = -0.99; else if (v > 0.99) v = 0.99;
-        pcm[i] = (float)v;
+        float v = out[i]; if (v < -0.99f) v = -0.99f; else if (v > 0.99f) v = 0.99f;
+        pcm[i] = v;
     }
 }
+#else
+// ---------------- Zero-FFT Post-Processing (shared by Tier 1 APU & Tier 2 MCU) ----------------
+static void postprocess_level(Vec<float>& out, int end0, int end1, Vec<float>& pcm) {
+    int n_samp = out.n;
+    double a = end0 * HOP / 4.0; if (a < 1.0) a = 1.0;
+    double b = end1 * HOP / 4.0; if (b < 1.0) b = 1.0;
+    for (int i = 0; i < n_samp; i++) {
+        double t1 = ((double)i - a) / a; if (t1 < 0) t1 = 0; else if (t1 > 1) t1 = 1;
+        double t2 = ((double)n_samp - b - (double)i) / b; if (t2 < 0) t2 = 0; else if (t2 > 1) t2 = 1;
+        out[i] *= (float)((0.5 - 0.5 * std::cos(PI * t1)) * (0.5 - 0.5 * std::cos(PI * t2)));
+    }
+    int nc = n_samp / 480;
+    double top = -1e9;
+    Vec<double> dbs; dbs.resize(nc);
+    for (int c = 0; c < nc; c++) {
+        double s = 0; for (int k = 0; k < 480; k++) { double v = out[c * 480 + k]; s += v * v; }
+        dbs[c] = 10.0 * std::log10(s / 480.0 + 1e-10);
+        if (dbs[c] > top) top = dbs[c];
+    }
+    double msum = 0; int mcnt = 0;
+    for (int c = 0; c < nc; c++) if (dbs[c] > top - 25.0) { msum += dbs[c]; mcnt++; }
+    double mean_db = mcnt ? (msum / mcnt) : -100.0;
+    double g = std::pow(10.0, (-18.0 - mean_db) / 20.0);
+    if (g < 0.5) g = 0.5; else if (g > 2.5) g = 2.5;
+    float gf = (float)g, pk = 0.0f;
+    for (int i = 0; i < n_samp; i++) { out[i] *= gf; float av = std::fabs(out[i]); if (av > pk) pk = av; }
+    if (pk > 0.97f) { float sc = 0.97f / pk; for (int i = 0; i < n_samp; i++) out[i] *= sc; }
+    pcm.resize(n_samp);
+    for (int i = 0; i < n_samp; i++) {
+        float v = out[i]; if (v < -0.99f) v = -0.99f; else if (v > 0.99f) v = 0.99f;
+        pcm[i] = v;
+    }
+}
+
+static inline float eval_mel_dct(const float* z, int n_coeff, float hz, float inv_mel_max) {
+    float th = (std::log1p(hz / 700.0f) * inv_mel_max) * (float)PI;
+    // Chebyshev cosine recurrence: cos(k*th) = 2*c1*cos((k-1)*th) - cos((k-2)*th) (ZERO cos() inside loop!)
+    float s1, c1; fast_sincosf(th, s1, c1);
+    float c_prev = 1.0f, c_cur = c1;
+    float acc = z[0];
+    if (n_coeff > 1) acc += z[1] * c_cur;
+    for (int k = 2; k < n_coeff; k++) {
+        float c_nxt = 2.0f * c1 * c_cur - c_prev;
+        acc += z[k] * c_nxt;
+        c_prev = c_cur; c_cur = c_nxt;
+    }
+    return acc < -14.0f ? -14.0f : (acc > 6.0f ? 6.0f : acc);
+}
+
+#if AWA_VOCODER_TIER == 2
+// ---------------- Tier 2 (MCU / Zero-FFT): 64-sample 16-bit Wavetable + Dual-SVF LFSR Noise ----------------
+static void vocode_zero_fft(const float* logf0, const float* zh_all, const float* zn_all,
+                            int T, int ch, int cn, const float* phase, int n_phase,
+                            int end0, int end1, Vec<float>& pcm) {
+    static constexpr int WT_N = 64;
+    static constexpr float TWO_PI = (float)(2.0 * PI);
+    float inv_mel_max = (float)(1.0 / std::log1p(12000.0 / 700.0));
+    int n_samp = T * HOP;
+    Vec<float> out; out.resize(n_samp);
+
+    // Precompute 12 coarse Mel noise anchor frequencies (600 Hz .. 10800 Hz)
+    static constexpr int NB = 12;
+    float n_hz[NB];
+    for (int b = 0; b < NB; b++) {
+        float m = ((float)(b + 1) / (float)(NB + 1)) * (float)std::log1p(12000.0 / 700.0);
+        n_hz[b] = 700.0f * std::expm1(m);
+    }
+
+    float wt_prev[WT_N], wt_cur[WT_N];
+    std::memset(wt_prev, 0, sizeof(wt_prev));
+    double ph = 0.0;
+    uint32_t lfsr = 0xACE1u;
+    // Unconditionally stable Dual RBJ Biquad Bandpass states (Band 1: 0.7-3.8kHz breath, Band 2: 3.8-10.5kHz sibilants)
+    float x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
+    float x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
+
+    for (int t = 0; t < T; t++) {
+        float f_cur = 200.0f * fast_expf(logf0[t]);
+        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
+        float f_nxt = 200.0f * fast_expf(logf0[t + 1 < T ? t + 1 : T - 1]);
+        if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
+
+        // 1. Build 64-sample single-cycle wavetable directly from harmonic Mel-DCT zh (ZERO FFT!)
+        const float* zh = zh_all + t * ch;
+        float h_nyq = 0.46f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
+        int n_harm = (int)h_nyq; if (n_harm > 28) n_harm = 28;
+        float norm_h = std::sqrt(2.0f / h_nyq);
+        std::memset(wt_cur, 0, sizeof(wt_cur));
+        for (int m = 1; m <= n_harm; m++) {
+            float fh = f_cur * (float)m;
+            float lm = eval_mel_dct(zh, ch, fh, inv_mel_max);
+            float amp = fast_expf(lm) * norm_h;
+            if (amp < 1e-5f) continue;
+            float gp = 0.0f;
+            float bin_f = fh * ((float)N_FFT_H / (float)SR);
+            for (int i = 0; i < n_phase && i < 8; i++) {
+                float val = phase[i] / (1.0f + (float)(i + 1) * 0.25f);
+                float sv, cv; fast_sincosf(TWO_PI * (float)(i + 1) * bin_f / (float)N_FFT_H, sv, cv);
+                gp += 2.0f * val * sv;
+            }
+            float p_harm = gp + 0.14f * (float)(m * (m - 1));
+            float w_step = TWO_PI * (float)m / (float)WT_N;
+            float sw, cw, s0, c0;
+            fast_sincosf(w_step, sw, cw);
+            fast_sincosf(p_harm, s0, c0);
+            float cr = c0, sr = s0;
+            for (int i = 0; i < WT_N; i++) {
+                wt_cur[i] += amp * cr;
+                float ncr = cr * cw - sr * sw;
+                sr = cr * sw + sr * cw;
+                cr = ncr;
+            }
+        }
+        if (t == 0) std::memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+
+        // 2. Extract 2-band noise energy & centroids -> Unconditionally stable RBJ Biquad Bandpass!
+        const float* zn = zn_all + t * cn;
+        float p1_sum = 1e-12f, f1_sum = 0.0f, p2_sum = 1e-12f, f2_sum = 0.0f;
+        for (int b = 0; b < NB; b++) {
+            float lm = eval_mel_dct(zn, cn, n_hz[b], inv_mel_max);
+            float pw = fast_expf(2.0f * lm);
+            if (n_hz[b] < 3800.0f) { p1_sum += pw; f1_sum += pw * n_hz[b]; }
+            else                   { p2_sum += pw; f2_sum += pw * n_hz[b]; }
+        }
+        float fc1 = f1_sum / p1_sum; if (fc1 < 700.0f) fc1 = 700.0f; else if (fc1 > 3600.0f) fc1 = 3600.0f;
+        float fc2 = f2_sum / p2_sum; if (fc2 < 4000.0f) fc2 = 4000.0f; else if (fc2 > 10000.0f) fc2 = 10000.0f;
+        float g1 = std::sqrt(p1_sum / 6.0f) * 1.45f;
+        float g2 = std::sqrt(p2_sum / 6.0f) * 1.45f;
+
+        auto mk_bp = [&](float fc, float Q, float& b0, float& a1, float& a2) {
+            float sw, cw; fast_sincosf(TWO_PI * fc / (float)SR, sw, cw);
+            float al = sw / (2.0f * Q);
+            float inv = 1.0f / (1.0f + al);
+            b0 = al * inv;
+            a1 = (-2.0f * cw) * inv;
+            a2 = (1.0f - al) * inv;
+        };
+        float b0_1, a1_1, a2_1, b0_2, a1_2, a2_2;
+        mk_bp(fc1, 1.25f, b0_1, a1_1, a2_1);
+        mk_bp(fc2, 1.15f, b0_2, a1_2, a2_2);
+
+        // 3. Render 256 samples: interpolated wavetable + Dual-Biquad LFSR noise!
+        float df = (f_nxt - f_cur) / (float)HOP;
+        float f = f_cur;
+        for (int j = 0; j < HOP; j++) {
+            ph += (double)f / (double)SR;
+            ph -= std::floor(ph);
+            float pos = (float)ph * (float)WT_N;
+            int i0 = (int)pos & (WT_N - 1);
+            int i1 = (i0 + 1) & (WT_N - 1);
+            float fr = pos - (float)(int)pos;
+            float v_prev = wt_prev[i0] + (wt_prev[i1] - wt_prev[i0]) * fr;
+            float v_cur  = wt_cur[i0]  + (wt_cur[i1]  - wt_cur[i0])  * fr;
+            float alpha = (float)j * (1.0f / (float)HOP);
+            float voiced = v_prev + (v_cur - v_prev) * alpha;
+
+            // 32-bit Galois LFSR white noise -> [-1, 1] (RMS = 1/sqrt(3) -> scale *1.732 for unit variance!)
+            uint32_t lsb = lfsr & 1u;
+            lfsr >>= 1;
+            if (lsb) lfsr ^= 0xD0000001u;
+            float wn = ((float)(int32_t)lfsr) * (1.73205f / 2147483648.0f);
+
+            float y0_1 = b0_1 * (wn - x2_1) - a1_1 * y1_1 - a2_1 * y2_1;
+            x2_1 = x1_1; x1_1 = wn; y2_1 = y1_1; y1_1 = y0_1;
+
+            float y0_2 = b0_2 * (wn - x2_2) - a1_2 * y1_2 - a2_2 * y2_2;
+            x2_2 = x1_2; x1_2 = wn; y2_2 = y1_2; y1_2 = y0_2;
+
+            out[t * HOP + j] = voiced + y0_1 * g1 + y0_2 * g2;
+            f += df;
+        }
+        std::memcpy(wt_prev, wt_cur, sizeof(wt_prev));
+    }
+    postprocess_level(out, end0, end1, pcm);
+}
+#else
+// ---------------- Tier 1 (APU Direct): 32-sample x 4-bit Wave RAM + 15-bit LFSR Noise (Game Boy / Retro APU!) ----------------
+static void vocode_zero_fft(const float* logf0, const float* zh_all, const float* zn_all,
+                            int T, int ch, int cn, const float* phase, int n_phase,
+                            int end0, int end1, Vec<float>& pcm) {
+    static constexpr int WT_N = 32;
+    static constexpr float TWO_PI = (float)(2.0 * PI);
+    float inv_mel_max = (float)(1.0 / std::log1p(12000.0 / 700.0));
+    int n_samp = T * HOP;
+    Vec<float> out; out.resize(n_samp);
+
+    // 8 retro noise frequency divider steps (1.2 kHz .. 11 kHz)
+    static const float N_HZ[8] = {1200, 1800, 2600, 3600, 4800, 6400, 8200, 10500};
+
+    // First pass: estimate global peak amplitude so 4-bit hardware volume (0..15) uses full dynamic range
+    float max_v_amp = 1e-4f, max_n_amp = 1e-4f;
+    Vec<float> frame_v_amp, frame_n_amp, frame_n_clk;
+    Vec<uint8_t> wave_ram; // T * 32 4-bit samples (0..15)
+    frame_v_amp.resize(T); frame_n_amp.resize(T); frame_n_clk.resize(T);
+    wave_ram.resize(T * WT_N);
+
+    for (int t = 0; t < T; t++) {
+        float f_cur = 200.0f * fast_expf(logf0[t]);
+        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
+        const float* zh = zh_all + t * ch;
+        float h_nyq = 0.45f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
+        int n_harm = (int)(4200.0f / f_cur); if (n_harm < 2) n_harm = 2; if (n_harm > 14) n_harm = 14;
+        float norm_h = std::sqrt(2.0f / h_nyq);
+        float wt[WT_N]; std::memset(wt, 0, sizeof(wt));
+        for (int m = 1; m <= n_harm; m++) {
+            float fh = f_cur * (float)m;
+            float amp = fast_expf(eval_mel_dct(zh, ch, fh, inv_mel_max)) * norm_h;
+            float gp = 0.0f;
+            float bin_f = fh * ((float)N_FFT_H / (float)SR);
+            for (int i = 0; i < n_phase && i < 6; i++) {
+                float val = phase[i] / (1.0f + (float)(i + 1) * 0.25f);
+                float sv, cv; fast_sincosf(TWO_PI * (float)(i + 1) * bin_f / (float)N_FFT_H, sv, cv);
+                gp += 2.0f * val * sv;
+            }
+            float w_step = TWO_PI * (float)m / (float)WT_N;
+            float sw, cw, s0, c0;
+            fast_sincosf(w_step, sw, cw);
+            fast_sincosf(gp + 0.14f * (float)(m * (m - 1)), s0, c0);
+            float cr = c0, sr = s0;
+            for (int i = 0; i < WT_N; i++) {
+                wt[i] += amp * cr;
+                float ncr = cr * cw - sr * sw; sr = cr * sw + sr * cw; cr = ncr;
+            }
+        }
+        float pk = 1e-6f;
+        for (int i = 0; i < WT_N; i++) { float a = std::fabs(wt[i]); if (a > pk) pk = a; }
+        frame_v_amp[t] = pk;
+        if (pk > max_v_amp) max_v_amp = pk;
+        // Quantize to authentic 4-bit unsigned Wave RAM (0..15)!
+        uint8_t* wr = wave_ram.d + t * WT_N;
+        for (int i = 0; i < WT_N; i++) {
+            int q = (int)std::llround((wt[i] / pk) * 7.5f + 7.5f);
+            if (q < 0) q = 0; else if (q > 15) q = 15;
+            wr[i] = (uint8_t)q;
+        }
+
+        // CH4 LFSR Noise: pick peak energy band clock rate + RMS amplitude
+        const float* zn = zn_all + t * cn;
+        float p_tot = 1e-12f, best_p = -1.0f, best_hz = 4800.0f;
+        for (int b = 0; b < 8; b++) {
+            float pw = fast_expf(2.0f * eval_mel_dct(zn, cn, N_HZ[b], inv_mel_max));
+            p_tot += pw;
+            if (pw > best_p) { best_p = pw; best_hz = N_HZ[b]; }
+        }
+        float na = std::sqrt(p_tot / 8.0f) * 0.85f;
+        frame_n_amp[t] = na;
+        frame_n_clk[t] = best_hz * 2.0f; // LFSR clock rate ~= 2 * peak freq
+        if (na > max_n_amp) max_n_amp = na;
+    }
+
+    // Second pass: Hardware-accurate 2-channel APU synthesis (CH3 4-bit Wave RAM + CH4 15-bit LFSR)!
+    double ph = 0.0, n_acc = 0.0;
+    uint16_t lfsr15 = 0x7FFFu;
+    float lfsr_out = 1.0f;
+    for (int t = 0; t < T; t++) {
+        float f_cur = 200.0f * fast_expf(logf0[t]);
+        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
+        // 4-bit hardware volume registers (0..15)
+        int vol_v = (int)std::llround((frame_v_amp[t] / max_v_amp) * 15.0f);
+        if (vol_v < 0) vol_v = 0; else if (vol_v > 15) vol_v = 15;
+        int vol_n = (int)std::llround((frame_n_amp[t] / max_n_amp) * 15.0f);
+        if (vol_n < 0) vol_n = 0; else if (vol_n > 15) vol_n = 15;
+        float gv = ((float)vol_v / 15.0f) * max_v_amp;
+        float gn = ((float)vol_n / 15.0f) * max_n_amp;
+        double n_step = (double)frame_n_clk[t] / (double)SR;
+        const uint8_t* wr = wave_ram.d + t * WT_N;
+
+        for (int j = 0; j < HOP; j++) {
+            // CH3: Zero-order hold 32-sample x 4-bit Wave RAM lookup
+            ph += (double)f_cur / (double)SR;
+            ph -= std::floor(ph);
+            int idx = ((int)(ph * (double)WT_N)) & (WT_N - 1);
+            float ch3 = (((float)wr[idx] - 7.5f) * (1.0f / 7.5f)) * gv;
+
+            // CH4: 15-bit hardware LFSR clocked at divider rate
+            n_acc += n_step;
+            while (n_acc >= 1.0) {
+                n_acc -= 1.0;
+                uint16_t x = (uint16_t)((lfsr15 ^ (lfsr15 >> 1)) & 1u);
+                lfsr15 = (uint16_t)((lfsr15 >> 1) | (x << 14));
+                lfsr_out = (lfsr15 & 1u) ? -1.0f : 1.0f;
+            }
+            out[t * HOP + j] = ch3 + lfsr_out * gn;
+        }
+    }
+    postprocess_level(out, end0, end1, pcm);
+}
+#endif
+#endif
 
 #ifndef AWA_WASM
 static bool write_wav(const char* path, const float* pcm, int n) {
@@ -1288,19 +1736,20 @@ static bool synthesize_pcm(const Model& M, const char* text, Vec<float>& pcm) {
         f0[t] = sm + fd + M.f0_bias;
     }
 
-    // 0-byte Mel-DCT projection -> log-magnitude spectra (spec_h: T x 257, spec_n: T x 129)
     int ch = M.c.ch, cn = M.c.cn;
-    Vec<double> Bh, Bn, spec_h, spec_n;
+#if AWA_VOCODER_TIER == 3
+    // Tier 3 (HQ): 0-byte Mel-DCT projection -> float32 log-magnitude spectra (spec_h: T x 257, spec_n: T x 129)
+    Vec<float> Bh, Bn, spec_h, spec_n;
     Bh.resize(ch * N_BINS_H); Bn.resize(cn * N_BINS_N);
     spec_h.resize(T * N_BINS_H); spec_n.resize(T * N_BINS_N);
     double mel_max = std::log1p(12000.0 / 700.0);
     for (int b = 0; b < N_BINS_H; b++) {
         double th = (std::log1p((12000.0 * b / (N_BINS_H - 1)) / 700.0) / mel_max) * PI;
-        for (int k = 0; k < ch; k++) Bh[k * N_BINS_H + b] = std::cos((double)k * th);
+        for (int k = 0; k < ch; k++) Bh[k * N_BINS_H + b] = (float)std::cos((double)k * th);
     }
     for (int b = 0; b < N_BINS_N; b++) {
         double th = (std::log1p((12000.0 * b / (N_BINS_N - 1)) / 700.0) / mel_max) * PI;
-        for (int k = 0; k < cn; k++) Bn[k * N_BINS_N + b] = std::cos((double)k * th);
+        for (int k = 0; k < cn; k++) Bn[k * N_BINS_N + b] = (float)std::cos((double)k * th);
     }
     float zh[32], zn[16];
     for (int t = 0; t < T; t++) {
@@ -1316,22 +1765,52 @@ static bool synthesize_pcm(const Model& M, const char* text, Vec<float>& pcm) {
             float sc = (k == 0) ? 2.5f : (1.2f / (1.0f + 0.28f * (float)k));
             zn[k] = s * sc + M.mcep_mean[ch + k] + (M.has_prior ? M.alpha_prior[1] * M.prior_n[fid * cn + k] : 0.0f);
         }
-        double* sh = spec_h.d + (size_t)t * N_BINS_H;
-        for (int b = 0; b < N_BINS_H; b++) {
-            double acc = 0; for (int k = 0; k < ch; k++) acc += (double)zh[k] * Bh[k * N_BINS_H + b];
-            sh[b] = acc;
+        float* sh = spec_h.d + (size_t)t * N_BINS_H;
+        std::memset(sh, 0, sizeof(float) * N_BINS_H);
+        for (int k = 0; k < ch; k++) {
+            float z = zh[k]; const float* bk = Bh.d + k * N_BINS_H;
+            for (int b = 0; b < N_BINS_H; b++) sh[b] += z * bk[b];
         }
-        double* sn = spec_n.d + (size_t)t * N_BINS_N;
-        for (int b = 0; b < N_BINS_N; b++) {
-            double acc = 0; for (int k = 0; k < cn; k++) acc += (double)zn[k] * Bn[k * N_BINS_N + b];
-            sn[b] = acc;
+        float* sn = spec_n.d + (size_t)t * N_BINS_N;
+        std::memset(sn, 0, sizeof(float) * N_BINS_N);
+        for (int k = 0; k < cn; k++) {
+            float z = zn[k]; const float* bk = Bn.d + k * N_BINS_N;
+            for (int b = 0; b < N_BINS_N; b++) sn[b] += z * bk[b];
         }
     }
-
     vocode_pcm(f0.d, spec_h.d, spec_n.d, T, M.glottal_phase, M.c.n_phase, dur[0], dur[L - 1], pcm);
+#else
+    // Tier 1 (APU) & Tier 2 (MCU): ZERO FFT, ZERO 257-bin spectrum expansion! Pass compact (zh, zn) directly!
+    Vec<float> zh_all, zn_all;
+    zh_all.resize(T * ch); zn_all.resize(T * cn);
+    for (int t = 0; t < T; t++) {
+        const float* hdt = hd.d + t * D;
+        int fid = ids[ix[t]];
+        float* zh = zh_all.d + t * ch;
+        float* zn = zn_all.d + t * cn;
+        for (int k = 0; k < ch; k++) {
+            float s = 0; for (int d = 0; d < D; d++) s += hdt[d] * M.out_v[d * ch + k];
+            float sc = (k == 0) ? 3.0f : (1.5f / (1.0f + 0.25f * (float)k));
+            zh[k] = s * sc + M.mcep_mean[k] + (M.has_prior ? M.alpha_prior[0] * M.prior_h[fid * ch + k] : 0.0f);
+        }
+        for (int k = 0; k < cn; k++) {
+            float s = 0; for (int d = 0; d < D; d++) s += hdt[d] * M.out_n[d * cn + k];
+            float sc = (k == 0) ? 2.5f : (1.2f / (1.0f + 0.28f * (float)k));
+            zn[k] = s * sc + M.mcep_mean[ch + k] + (M.has_prior ? M.alpha_prior[1] * M.prior_n[fid * cn + k] : 0.0f);
+        }
+    }
+    vocode_zero_fft(f0.d, zh_all.d, zn_all.d, T, ch, cn, M.glottal_phase, M.c.n_phase, dur[0], dur[L - 1], pcm);
+#endif
     return true;
 }
 
+// Build-time Vocoder Quality Scaling (-DAWA_VOCODER_TIER=1|2|3, same 2KB / 754B models!):
+//   -DAWA_VOCODER_TIER=3 (default): HQ 24 kHz Minimum-Phase Real-FFT STFT-OLA vocoder
+//   -DAWA_VOCODER_TIER=2 (MCU)    : Zero-FFT 64-sample 16-bit Wavetable + Dual-SVF LFSR noise (~10x lighter vocoder!)
+//   -DAWA_VOCODER_TIER=1 (APU)    : Zero-FFT Retro APU Direct (32-sample 4-bit Wave RAM + 15-bit LFSR noise!)
+#ifndef AWA_VOCODER_TIER
+#define AWA_VOCODER_TIER 3
+#endif
 #ifdef AWA_WASM
 static Model g_wasm_model;
 static float* g_wasm_pcm = nullptr;

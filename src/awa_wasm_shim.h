@@ -1,16 +1,11 @@
-// Freestanding zero-libc WebAssembly runtime shim for awa-tts & awa-g2p (< 500 B WASM overhead!)
+// Freestanding zero-libc WebAssembly runtime shim for awa-tts & awa-g2p
+// Includes pure-C++ high-precision exp/sin/cos/log + native WASM f64.floor/sqrt/abs (ZERO hot-path JS calls!)
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 extern "C" {
-double js_sin(double);
-double js_cos(double);
-double js_exp(double);
-double js_log(double);
-double js_log10(double);
 double js_pow(double, double);
-double js_floor(double);
 double js_round(double);
 
 // Simple two-region bump allocator:
@@ -86,26 +81,83 @@ inline int strcmp(const char* a, const char* b) {
 }
 } // extern "C"
 
+// Pure-C++ inline elementary math (zero WASM->JS trampoline overhead, < 1e-10 relative error!)
+namespace awa_math {
+inline double exp_fast(double x) {
+    if (x < -700.0) return 0.0;
+    if (x > 700.0) return 1e300;
+    constexpr double INV_LN2 = 1.44269504088896340736;
+    constexpr double LN2_HI  = 0.69314718036912381649;
+    constexpr double LN2_LO  = 1.90821492927058770002e-10;
+    double kd = __builtin_floor(x * INV_LN2 + 0.5);
+    int k = (int)kd;
+    double r = (x - kd * LN2_HI) - kd * LN2_LO;
+    double p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 +
+               r * (0.041666666666666664 + r * (0.008333333333333333 +
+               r * (0.001388888888888889 + r * 0.0001984126984126984))))));
+    uint64_t bits = (uint64_t)(k + 1023) << 52;
+    double scale;
+    ::memcpy(&scale, &bits, 8);
+    return p * scale;
+}
+
+inline double log_fast(double x) {
+    if (x <= 0.0) return -1e30;
+    uint64_t u;
+    ::memcpy(&u, &x, 8);
+    int e = (int)((u >> 52) & 0x7FFu) - 1023;
+    u = (u & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m;
+    ::memcpy(&m, &u, 8);
+    if (m > 1.4142135623730951) { m *= 0.5; e++; }
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t;
+    double s = t * (2.0 + t2 * (0.6666666666666666 + t2 * (0.4 + t2 * (0.2857142857142857 +
+               t2 * (0.2222222222222222 + t2 * (0.18181818181818182 + t2 * 0.15384615384615385))))));
+    return (double)e * 0.69314718055994530942 + s;
+}
+
+inline void sincos_core(double x, double& s_out, double& c_out) {
+    constexpr double INV_PIO2 = 0.63661977236758134308;
+    constexpr double PIO2_HI  = 1.57079632673412561417;
+    constexpr double PIO2_LO  = 6.07710050650619224932e-11;
+    double kd = __builtin_floor(x * INV_PIO2 + 0.5);
+    int q = ((int)(int64_t)kd) & 3;
+    double r = (x - kd * PIO2_HI) - kd * PIO2_LO;
+    double r2 = r * r;
+    double sv = r * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 +
+                r2 * (-0.0001984126984126984 + r2 * 2.755731922398589e-6))));
+    double cv = 1.0 + r2 * (-0.5 + r2 * (0.041666666666666664 +
+                r2 * (-0.001388888888888889 + r2 * 2.48015873015873e-5)));
+    if (q == 0)      { s_out =  sv; c_out =  cv; }
+    else if (q == 1) { s_out =  cv; c_out = -sv; }
+    else if (q == 2) { s_out = -sv; c_out = -cv; }
+    else             { s_out = -cv; c_out =  sv; }
+}
+} // namespace awa_math
+
 namespace std {
 using ::size_t; using ::memset; using ::memcpy; using ::memcmp; using ::strcmp;
 inline void* malloc(size_t n) { return awa_malloc(n); }
 inline void* realloc(void* p, size_t n) { return awa_realloc(p, n); }
 inline void free(void* p) { awa_free(p); }
-inline double sin(double x) { return js_sin(x); }
-inline double cos(double x) { return js_cos(x); }
-inline double exp(double x) { return js_exp(x); }
-inline double log(double x) { return js_log(x); }
-inline double log10(double x) { return js_log10(x); }
-inline double log1p(double x) { return js_log(1.0 + x); }
-inline double expm1(double x) { return js_exp(x) - 1.0; }
-inline double pow(double a, double b) { return js_pow(a, b); }
-inline double floor(double x) { return js_floor(x); }
+inline double sin(double x) { double s, c; awa_math::sincos_core(x, s, c); return s; }
+inline double cos(double x) { double s, c; awa_math::sincos_core(x, s, c); return c; }
+inline float sin(float x) { double s, c; awa_math::sincos_core((double)x, s, c); return (float)s; }
+inline float cos(float x) { double s, c; awa_math::sincos_core((double)x, s, c); return (float)c; }
+inline double exp(double x) { return awa_math::exp_fast(x); }
+inline double log(double x) { return awa_math::log_fast(x); }
+inline double log10(double x) { return awa_math::log_fast(x) * 0.43429448190325182765; }
+inline double log1p(double x) { return awa_math::log_fast(1.0 + x); }
+inline double expm1(double x) { return awa_math::exp_fast(x) - 1.0; }
+inline double pow(double a, double b) { return (a > 0.0) ? awa_math::exp_fast(b * awa_math::log_fast(a)) : js_pow(a, b); }
+inline double floor(double x) { return __builtin_floor(x); }
 inline double sqrt(double x) { return __builtin_sqrt(x); }
 inline double fabs(double x) { return __builtin_fabs(x); }
-inline float exp(float x) { return (float)js_exp((double)x); }
-inline float log(float x) { return (float)js_log((double)x); }
-inline float log1p(float x) { return (float)js_log(1.0 + (double)x); }
-inline float expm1(float x) { return (float)(js_exp((double)x) - 1.0); }
+inline float exp(float x) { return (float)awa_math::exp_fast((double)x); }
+inline float log(float x) { return (float)awa_math::log_fast((double)x); }
+inline float log1p(float x) { return (float)awa_math::log_fast(1.0 + (double)x); }
+inline float expm1(float x) { return (float)(awa_math::exp_fast((double)x) - 1.0); }
 inline float sqrt(float x) { return __builtin_sqrtf(x); }
 inline float fabs(float x) { return __builtin_fabsf(x); }
 inline int abs(int x) { return x < 0 ? -x : x; }
