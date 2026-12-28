@@ -44,14 +44,20 @@ from common import (
     VOCAB,
     StratifiedAcousticCache,
     build_analytic_spectral_prior,
+    build_analytic_spectral_prior_mel,
     build_articulatory_matrix,
+    build_cheb_layer_basis,
+    build_duration_prior_56,
     build_exp_kernels,
     build_phoneme_factor_matrix,
     build_spike_laplace_cdf,
     calibrate_f0_bias,
+    coarticulate_prior,
     compute_prosody_v2_np,
     fit_best_2byte_prior,
+    fujisaki_f0_prior,
     make_mel_dct_basis,
+    pack_i4_deltas,
     pack_i4_phase,
     pack_i8,
     q_i8_ste,
@@ -60,6 +66,7 @@ from common import (
     rd_quant_noclip,
     rn,
     silky_native_loss,
+    unpack_i4_deltas,
     unpack_i4_phase,
     unpack_i8,
     vocode_breathy,
@@ -94,7 +101,20 @@ A5V2_ARCHS: Dict[str, dict] = {
     ),
 }
 
-ALL_ARCHS = list(K2FN_ARCHS.keys()) + list(A5V2_ARCHS.keys())
+A5HF_ARCH_LIST = ["500b_d16", "500b", "500b_untied"]
+A5HF_ARCHS: Dict[str, dict] = {
+    "500b_d16": dict(
+        target_bytes=512, tied=True, D=16, H=28, el=4, dl=8, k=7, art_r=5, pr_r=3, ch=18, cn=10
+    ),
+    "500b": dict(
+        target_bytes=512, tied=True, D=14, H=24, el=4, dl=8, k=7, art_r=5, pr_r=3, ch=18, cn=10
+    ),
+    "500b_untied": dict(
+        target_bytes=512, tied=False, D=12, H=16, el=4, dl=8, k=7, art_r=5, pr_r=3, ch=18, cn=10
+    ),
+}
+
+ALL_ARCHS = list(K2FN_ARCHS.keys()) + list(A5V2_ARCHS.keys()) + list(A5HF_ARCHS.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -832,6 +852,407 @@ class AwaVoiceSub1KB(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Model 3: A5HF (<= 512 B Tied-Sign Hopfield FFN + Coarticulated Priors)
+# ---------------------------------------------------------------------------
+class AwaVoice500B(nn.Module):
+    format_ext = "a5hf"
+    outputs_mel_spec = True
+
+    def __init__(self, arch: str):
+        super().__init__()
+        self.arch = arch
+        c = A5HF_ARCHS[arch]
+        self.c = c
+        self.ch, self.cn = c["ch"], c["cn"]
+        self.mcep_tot = self.ch + self.cn
+        self.tied = c["tied"]
+        self.use_qat = False
+        self.frozen_masks = None
+        D, H, el, dl, k, art_r, pr_r = c["D"], c["H"], c["el"], c["dl"], c["k"], c["art_r"], c["pr_r"]
+
+        self.register_buffer("art", torch.from_numpy(build_articulatory_matrix()))
+        self.register_buffer("L_emb", torch.from_numpy(build_cheb_layer_basis(el + dl)))
+        self.register_buffer("prior_dur", torch.from_numpy(build_duration_prior_56()))
+        sh_p, sn_p = build_analytic_spectral_prior_mel(64, 32)
+        self.register_buffer("prior_sh64", torch.from_numpy(sh_p))
+        self.register_buffer("prior_sn32", torch.from_numpy(sn_p))
+        mel64 = np.linspace(0.0, math.pi, 64, dtype=np.float64)
+        self.register_buffer("Bh64", torch.from_numpy(np.cos(np.outer(np.arange(self.ch), mel64)).astype(np.float32)))
+        mel32 = np.linspace(0.0, math.pi, 32, dtype=np.float64)
+        self.register_buffer("Bn32", torch.from_numpy(np.cos(np.outer(np.arange(self.cn), mel32)).astype(np.float32)))
+        self.register_buffer("coart_k", torch.tensor([[[0.10, 0.22, 0.36, 0.22, 0.10]]], dtype=torch.float32))
+
+        s_h = [3.0] + [1.5 / (1.0 + 0.25 * i) for i in range(1, self.ch)]
+        s_n = [2.5] + [1.2 / (1.0 + 0.28 * i) for i in range(1, self.cn)]
+        self.register_buffer("scale_h", torch.tensor(s_h, dtype=torch.float32))
+        self.register_buffer("scale_n", torch.tensor(s_n, dtype=torch.float32))
+        self.register_buffer("scale_mu", torch.tensor(s_h + s_n, dtype=torch.float32))
+
+        self.glottal_phase = nn.Parameter(
+            torch.from_numpy(DEFAULT_GLOTTAL_PHASE_16[:N_PHASE_12].copy()), requires_grad=False
+        )
+        self.durb = nn.Parameter(torch.tensor([1.80, 0.0]))
+        self.f0_bias = nn.Parameter(torch.tensor(0.92))
+        self.mcep_dc = nn.Parameter(torch.tensor([-4.5, -5.0]))
+        self.f0_tau = nn.Parameter(torch.tensor([1.8, 1.8]))
+        self.alpha_prior = nn.Parameter(torch.tensor([0.50, 0.50]))
+        self.alpha_pros = nn.Parameter(torch.tensor([1.0, 0.50]))
+
+        self.log_p0_d = nn.Parameter(torch.tensor(-1.0))
+        self.log_beta_d = nn.Parameter(torch.tensor(-0.3))
+        self.log_p0_s = nn.Parameter(torch.tensor(-0.4))
+        self.log_beta_s = nn.Parameter(torch.tensor(0.2))
+
+        self.q_meta: List[Tuple[str, int, int, float]] = []
+        self.log_steps = nn.ParameterDict()
+
+        def reg_q(name: str, tensor: torch.Tensor, grp: int, dim: int, rwt: float):
+            setattr(self, name, nn.Parameter(tensor))
+            if dim < 0:
+                s0 = tensor.detach().abs().max().clamp_min(0.04) / 8.0
+                self.log_steps[name] = nn.Parameter(torch.log(s0).reshape(()))
+            else:
+                s0 = tensor.detach().abs().amax(dim=dim, keepdim=True).clamp_min(0.04) / 8.0
+                self.log_steps[name] = nn.Parameter(torch.log(s0))
+            self.q_meta.append((name, grp, dim, rwt))
+
+        reg_q("mcep_ac", torch.zeros(self.mcep_tot), 0, -1, 0.12)
+        reg_q("f0_lin", torch.zeros(N_PROS_V2, 3), 0, -1, 0.20)
+        reg_q("dw", torch.randn(D, 1, k) * 0.25, 0, -1, 0.40)
+        reg_q("film_w", torch.randn(3, 2 * D) * 0.22, 0, -1, 0.45)
+        reg_q("pos", torch.randn(4, D) * 0.30, 0, -1, 0.40)
+        reg_q("dur_w", torch.zeros(D, 2), 0, -1, 0.15)
+        reg_q("f0_h", torch.zeros(D, 3), 0, -1, 0.15)
+        reg_q("f0_d", torch.zeros(D, 1), 0, -1, 0.15)
+        if self.tied:
+            s_init = torch.tensor([0.35 if i % 2 == 0 else -0.35 for i in range(H)], dtype=torch.float32)
+            reg_q("ffn_s", s_init, 0, -1, 0.25)
+
+        reg_q("art_u", torch.randn(24, art_r) / math.sqrt(24), 1, -1, 0.65)
+        reg_q("art_v", torch.randn(art_r, D) / math.sqrt(art_r), 1, -1, 0.65)
+        reg_q("pros_u", torch.randn(N_PROS_V2, pr_r) / math.sqrt(N_PROS_V2), 1, -1, 0.55)
+        reg_q("pros_v", torch.randn(pr_r, D) / math.sqrt(pr_r), 1, -1, 0.55)
+        reg_q("w1", torch.randn(D, H) / math.sqrt(D), 1, -1, 1.00)
+        if not self.tied:
+            reg_q("w2", torch.randn(H, D) * (0.35 / math.sqrt(H)), 1, -1, 1.00)
+        reg_q("out_v", torch.randn(D, self.ch) * (0.4 / math.sqrt(D)), 1, 0, 0.55)
+        reg_q("out_n", torch.randn(D, self.cn) * (0.4 / math.sqrt(D)), 1, -1, 0.45)
+
+    def init_from_cache(self, cache: StratifiedAcousticCache, glottal_phase: Optional[np.ndarray] = None):
+        with torch.no_grad():
+            dev = self.mcep_ac.device
+            if glottal_phase is not None:
+                gp = np.asarray(glottal_phase, dtype=np.float32).ravel()[:N_PHASE_12]
+                self.glottal_phase.data[: len(gp)].copy_(torch.from_numpy(gp).to(dev))
+            stride = max(1, len(cache.train_idx) // 512)
+            sample_utts = cache.train_idx[::stride]
+            zh_s = torch.cat([cache.zh[cache.f_off[u] : cache.f_off[u + 1]].float() for u in sample_utts], dim=0)
+            zn_s = torch.cat([cache.zn[cache.f_off[u] : cache.f_off[u + 1]].float() for u in sample_utts], dim=0)
+            f0_s = torch.cat([cache.f0[cache.f_off[u] : cache.f_off[u + 1]].float() for u in sample_utts], dim=0)
+            voiced_mask = zh_s[:, 0] > zh_s[:, 0].quantile(0.60)
+            self.f0_bias.data.fill_(float(f0_s[voiced_mask].mean()))
+            mu = torch.cat([zh_s, zn_s], dim=-1).mean(0)
+            self.mcep_dc.data[0] = mu[0]
+            self.mcep_dc.data[1] = mu[self.ch]
+            mu_rem = mu.clone()
+            mu_rem[0] = 0.0
+            mu_rem[self.ch] = 0.0
+            self.mcep_ac.data.copy_(mu_rem / self.scale_mu)
+
+    @torch.no_grad()
+    def clamp_outv_deltas(self):
+        ls = self.log_steps["out_v"].data
+        med = ls.median()
+        ls.clamp_(med - 7.0 * LOG_STEP_B, med + 7.0 * LOG_STEP_B)
+
+    def sync_log_steps_from_weights(self, div: float = 9.0):
+        with torch.no_grad():
+            for name, _, dim, _ in self.q_meta:
+                w = getattr(self, name)
+                if dim < 0:
+                    s0 = w.abs().max().clamp_min(0.02) / div
+                    self.log_steps[name].data.copy_(torch.log(s0).reshape(()))
+                else:
+                    s0 = w.abs().amax(dim=dim, keepdim=True).clamp_min(0.02) / div
+                    ls = torch.log(s0)
+                    med = ls.median()
+                    self.log_steps[name].data.copy_(ls.clamp(med - 7.0 * LOG_STEP_B, med + 7.0 * LOG_STEP_B))
+
+    @torch.no_grad()
+    def nudge_steps_up(self, delta: float = 0.025):
+        for nm, g, _, _ in self.q_meta:
+            if g == 1:
+                self.log_steps[nm].data.add_(delta)
+        self.clamp_outv_deltas()
+
+    @torch.no_grad()
+    def freeze_current_mask(self):
+        self.clamp_outv_deltas()
+        masks = {}
+        for name, _, dim, _ in self.q_meta:
+            w = getattr(self, name)
+            ql = torch.clamp(torch.round(self.log_steps[name] / LOG_STEP_B), -127.0, 127.0)
+            s = torch.exp(ql * LOG_STEP_B)
+            q_int = torch.clamp(torch.round(w / s), -float(QMAX), float(QMAX))
+            m = (q_int != 0).float()
+            masks[name] = m
+            w_act = (w * m).abs()
+            if dim < 0:
+                s_need = w_act.max().clamp_min(0.015) / 11.5
+                self.log_steps[name].data.copy_(torch.maximum(self.log_steps[name].data, torch.log(s_need).reshape(())))
+            else:
+                s_need = w_act.amax(dim=dim, keepdim=True).clamp_min(0.015) / 11.5
+                self.log_steps[name].data.copy_(torch.maximum(self.log_steps[name].data, torch.log(s_need)))
+        self.clamp_outv_deltas()
+        self.frozen_masks = masks
+
+    def _q(self, name: str, rate_acc, sat_acc):
+        grp, rwt = self._meta_map[name]
+        fmask = self.frozen_masks[name] if self.frozen_masks is not None else None
+        lp0 = self.log_p0_d if grp == 0 else self.log_p0_s
+        lb = self.log_beta_d if grp == 0 else self.log_beta_s
+        w_q, bits, sat = rd_quant_noclip(getattr(self, name), self.log_steps[name], self.use_qat, lp0, lb, fmask)
+        return w_q, rate_acc + rwt * bits, sat_acc + sat
+
+    def _run_stack(self, h, mask, loop_offset, loops, gb_mat, dw, w1, w2_or_s):
+        m = mask[..., None]
+        hk = dw.shape[-1] // 2
+        D = self.c["D"]
+        for l in range(loops):
+            dl = 1 << (l % 3)
+            g = 1.0 + gb_mat[loop_offset + l, :D]
+            b = gb_mat[loop_offset + l, D:]
+            r = (rn(h) * g + b) * m
+            r = F.conv1d(r.transpose(1, 2), dw, padding=dl * hk, dilation=dl, groups=D).transpose(1, 2)
+            if self.tied:
+                h = h + (F.relu(r @ w1) * w2_or_s) @ w1.T
+            else:
+                h = h + F.relu(r @ w1) @ w2_or_s
+        return rn(h)
+
+    def _encode(self, ids, pros, mask):
+        if not hasattr(self, "_meta_map"):
+            self._meta_map = {nm: (grp, rwt) for nm, grp, _, rwt in self.q_meta}
+        r = ids.new_zeros((), dtype=torch.float32)
+        sat = ids.new_zeros((), dtype=torch.float32)
+        c = self.c
+        art_u, r, sat = self._q("art_u", r, sat)
+        art_v, r, sat = self._q("art_v", r, sat)
+        pros_u, r, sat = self._q("pros_u", r, sat)
+        pros_v, r, sat = self._q("pros_v", r, sat)
+        film_w, r, sat = self._q("film_w", r, sat)
+        dur_w, r, sat = self._q("dur_w", r, sat)
+        dw, r, sat = self._q("dw", r, sat)
+        w1, r, sat = self._q("w1", r, sat)
+        w2_or_s, r, sat = self._q("ffn_s" if self.tied else "w2", r, sat)
+
+        h = rn((self.art[ids] @ art_u) @ art_v + (pros @ pros_u) @ pros_v)
+        gb_mat = self.L_emb @ film_w
+        h = self._run_stack(h, mask, 0, c["el"], gb_mat, dw, w1, w2_or_s)
+        apros = self.alpha_pros.clamp(-2.0, 2.0)
+        dr_d = h @ dur_w
+        dur_prior = self.prior_dur[ids] + apros[1] * pros[..., 12]
+        dr = torch.stack([dur_prior + dr_d[..., 0] + self.durb[0], dr_d[..., 1] + self.durb[1]], dim=-1)
+        return h, dr, gb_mat, (dw, w1, w2_or_s), r, sat
+
+    def forward_batch(self, ids, pros, mask, ix, x_pos, fm, return_hidden: bool = False):
+        c = self.c
+        D = c["D"]
+        h, dr, gb_mat, (dw, w1, w2_or_s), r, sat = self._encode(ids, pros, mask)
+
+        pos, r, sat = self._q("pos", r, sat)
+        hd = h.gather(1, ix[..., None].expand(-1, -1, D)) + x_pos @ pos
+        hd = self._run_stack(rn(hd), fm.float(), c["el"], c["dl"], gb_mat, dw, w1, w2_or_s)
+
+        f0_lin, r, sat = self._q("f0_lin", r, sat)
+        f0_h, r, sat = self._q("f0_h", r, sat)
+        f0_d, r, sat = self._q("f0_d", r, sat)
+        apros = self.alpha_pros.clamp(-2.0, 2.0)
+        f0_q = apros[0] * fujisaki_f0_prior(pros) + pros @ f0_lin + (h @ f0_h)
+        f0_f_q = f0_q.gather(1, ix[..., None].expand(-1, -1, 3))
+        r0, r1 = x_pos[..., 0], x_pos[..., 1]
+        f0_macro = (r1 * r1) * f0_f_q[..., 0] + (2.0 * r0 * r1) * f0_f_q[..., 1] + (r0 * r0) * f0_f_q[..., 2]
+        kern_f0 = build_exp_kernels(self.f0_tau[0:1], self.f0_tau[1:2], half_k=5)
+        f0 = F.conv1d(f0_macro.unsqueeze(1), kern_f0, padding=5).squeeze(1) + (hd @ f0_d).squeeze(-1) + self.f0_bias
+
+        mcep_ac, r, sat = self._q("mcep_ac", r, sat)
+        W_v, r, sat = self._q("out_v", r, sat)
+        W_n, r, sat = self._q("out_n", r, sat)
+
+        mu = mcep_ac * self.scale_mu
+        mu_h = mu[: self.ch].clone(); mu_h[0] = mu_h[0] + self.mcep_dc[0]
+        mu_n = mu[self.ch :].clone(); mu_n[0] = mu_n[0] + self.mcep_dc[1]
+
+        f_ids = ids.gather(1, ix)
+        ap = self.alpha_prior.clamp(-1.5, 1.5)
+        sh_prior = coarticulate_prior(self.prior_sh64[f_ids], self.coart_k)
+        sn_prior = coarticulate_prior(self.prior_sn32[f_ids], self.coart_k)
+        sh_p = ap[0] * sh_prior + ((hd @ W_v) * self.scale_h + mu_h) @ self.Bh64
+        sn_p = ap[1] * sn_prior + ((hd @ W_n) * self.scale_n + mu_n) @ self.Bn32
+        if return_hidden:
+            return f0, sh_p, sn_p, dr, r, sat, h, hd
+        return f0, sh_p, sn_p, dr, r, sat
+
+    @torch.no_grad()
+    def synthesize_wav(self, ids_list: List[int], pit_list: List[int], device, seed: int = 0) -> np.ndarray:
+        ids = torch.tensor([ids_list], dtype=torch.long, device=device)
+        pros = torch.from_numpy(compute_prosody_v2_np(np.array(ids_list), np.array(pit_list))).unsqueeze(0).to(device)
+        mask = torch.ones_like(ids, dtype=torch.float32)
+        _, dr, _, _, _, _ = self._encode(ids, pros, mask)
+        on = (ids == 1) | (ids == 2) | (ids == 4) | (ids >= 8) | (dr[..., 1] > 0)
+        d = torch.where(on, dr[..., 0].clamp(0, 6).expm1().round().clamp_min(1), torch.zeros_like(dr[..., 0])).long()
+        L = d.sum(1)
+        T = int(L.max())
+        end = d.cumsum(1)
+        f = torch.arange(T, device=device)[None].expand(1, T).contiguous()
+        ix = torch.searchsorted(end.contiguous(), f, right=True).clamp(max=d.shape[1] - 1)
+        own = d.gather(1, ix).clamp_min(1)
+        off = (f - (end.gather(1, ix) - own)).float()
+        rel = (off + 0.5) / own
+        x_pos = torch.stack(
+            (rel, 1 - rel, torch.log1p(own.float()) / 4, torch.minimum(off, own - 1 - off).clamp(0, 8) / 8), -1
+        )
+        fm = f < L[:, None]
+        f0, sh64, sn32, _, _, _ = self.forward_batch(ids, pros, mask, ix, x_pos, fm)
+
+        mel_max = math.log1p(12000.0 / 700.0)
+        hz_h = torch.linspace(0.0, 12000.0, N_BINS_H, device=device)
+        u_h = (torch.log1p(hz_h / 700.0) / mel_max) * 63.0
+        i0 = u_h.long().clamp(max=62); fr = (u_h - i0.float()).view(1, 1, -1)
+        sh257 = sh64[..., i0] * (1.0 - fr) + sh64[..., i0 + 1] * fr
+        hz_n = torch.linspace(0.0, 12000.0, N_BINS_N, device=device)
+        u_n = (torch.log1p(hz_n / 700.0) / mel_max) * 31.0
+        j0 = u_n.long().clamp(max=30); fn = (u_n - j0.float()).view(1, 1, -1)
+        sn129 = sn32[..., j0] * (1.0 - fn) + sn32[..., j0 + 1] * fn
+        return vocode_breathy(
+            f0[0].cpu().numpy(),
+            sh257[0].cpu().numpy(),
+            sn129[0].cpu().numpy(),
+            seed=seed,
+            ends=(int(d[0, 0]), int(d[0, -1])),
+            fixed_phase=self.glottal_phase.detach().cpu().numpy(),
+        )
+
+    @torch.no_grad()
+    def _collect_group_syms(self):
+        step_blob = bytearray()
+        syms_g: List[List[np.ndarray]] = [[], []]
+        n_sat = 0
+        for name, grp, dim, _ in self.q_meta:
+            w = getattr(self, name).detach().float().cpu()
+            ql = torch.clamp(torch.round(self.log_steps[name].detach().float().cpu() / LOG_STEP_B), -127, 127)
+            if dim < 0:
+                step_blob.extend(ql.to(torch.int8).numpy().ravel().tobytes())
+                s = torch.exp(ql * LOG_STEP_B)
+            else:
+                packed = pack_i4_deltas(ql.numpy().ravel())
+                step_blob.extend(packed)
+                ql_rec, _ = unpack_i4_deltas(packed, 0, self.ch)
+                s = torch.exp(torch.from_numpy(ql_rec).reshape(tuple(ql.shape)) * LOG_STEP_B)
+            q_int = torch.clamp(torch.round(w / s), -QMAX, QMAX)
+            if self.frozen_masks is not None:
+                q_int = q_int * self.frozen_masks[name].cpu()
+            n_sat += int((q_int.abs() >= QMAX).sum().item())
+            syms_g[grp].append(q_int.to(torch.int64).numpy().ravel() + QMAX)
+        return bytes(step_blob), np.concatenate(syms_g[0]), np.concatenate(syms_g[1]), n_sat
+
+    @torch.no_grad()
+    def measure_exact_bytes(self) -> Tuple[int, float, int]:
+        step_blob, s0, s1, n_sat = self._collect_group_syms()
+        _, _, b0 = fit_best_2byte_prior(s0)
+        _, _, b1 = fit_best_2byte_prior(s1)
+        meta_bytes = 5 + 10 + 6 + 8 + len(step_blob) + 6
+        est = meta_bytes + int(math.ceil(b0 / 8.0)) + int(math.ceil(b1 / 8.0)) + 4
+        zpct = float((np.concatenate([s0, s1]) == QMAX).mean() * 100.0)
+        return est, zpct, n_sat
+
+    @torch.no_grad()
+    def export_bytes(self) -> bytes:
+        arch_id = A5HF_ARCH_LIST.index(self.arch)
+        step_blob, s0, s1, _ = self._collect_group_syms()
+        p0_0, b_0, _ = fit_best_2byte_prior(s0)
+        p0_1, b_1, _ = fit_best_2byte_prior(s1)
+        bs0 = range_encode(s0, build_spike_laplace_cdf(p0_0, b_0))
+        bs1 = range_encode(s1, build_spike_laplace_cdf(p0_1, b_1))
+        ftau_i8 = np.clip(np.round(self.f0_tau.detach().float().cpu().numpy() / (4.0 / 127.0)), -127, 127).astype(np.int8)
+        ap_i8 = np.clip(np.round(self.alpha_prior.detach().float().cpu().numpy() / (1.5 / 127.0)), -127, 127).astype(np.int8)
+        apros_i8 = np.clip(np.round(self.alpha_pros.detach().float().cpu().numpy() / (2.0 / 127.0)), -127, 127).astype(np.int8)
+        sc5 = np.array(
+            [
+                float(self.durb[0].detach().cpu()), float(self.durb[1].detach().cpu()),
+                float(self.f0_bias.detach().cpu()),
+                float(self.mcep_dc[0].detach().cpu()), float(self.mcep_dc[1].detach().cpu()),
+            ],
+            dtype="<f2",
+        )
+        return b"".join([
+            struct.pack("<4sB", b"A5HF", arch_id),
+            sc5.tobytes(),
+            ftau_i8.tobytes(),
+            ap_i8.tobytes(),
+            apros_i8.tobytes(),
+            pack_i4_phase(self.glottal_phase),
+            step_blob,
+            struct.pack("<BBBBH", p0_0, b_0, p0_1, b_1, len(bs0)),
+            bs0,
+            bs1,
+        ])
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "AwaVoice500B":
+        magic, arch_id = struct.unpack("<4sB", data[:5])
+        assert magic == b"A5HF", f"Expected A5HF, got {magic!r}"
+        m = cls(A5HF_ARCH_LIST[arch_id])
+        at = 5
+        sc = np.frombuffer(data, dtype="<f2", count=5, offset=at).astype(np.float32); at += 10
+        m.durb.data.copy_(torch.tensor([sc[0], sc[1]]))
+        m.f0_bias.data.fill_(float(sc[2]))
+        m.mcep_dc.data.copy_(torch.tensor([sc[3], sc[4]]))
+        ftau = np.frombuffer(data, dtype=np.int8, count=2, offset=at).astype(np.float32) * (4.0 / 127.0); at += 2
+        m.f0_tau.data.copy_(torch.from_numpy(ftau.copy()))
+        ap = np.frombuffer(data, dtype=np.int8, count=2, offset=at).astype(np.float32) * (1.5 / 127.0); at += 2
+        m.alpha_prior.data.copy_(torch.from_numpy(ap.copy()))
+        apros = np.frombuffer(data, dtype=np.int8, count=2, offset=at).astype(np.float32) * (2.0 / 127.0); at += 2
+        m.alpha_pros.data.copy_(torch.from_numpy(apros.copy()))
+        vp, at = unpack_i4_phase(data, at); m.glottal_phase.data.copy_(vp)
+
+        q_logs = []
+        for name, _, dim, _ in m.q_meta:
+            ls = m.log_steps[name]
+            if dim < 0:
+                ql = torch.tensor(float(np.frombuffer(data, dtype=np.int8, count=1, offset=at)[0]))
+                at += 1
+            else:
+                ql_np, at = unpack_i4_deltas(data, at, m.ch)
+                ql = torch.from_numpy(ql_np.reshape(tuple(ls.shape)).copy())
+            q_logs.append(ql)
+        p0_0, b_0, p0_1, b_1, len0 = struct.unpack("<BBBBH", data[at : at + 6]); at += 6
+        bs0 = data[at : at + len0]; at += len0
+        bs1 = data[at:]
+
+        n0 = sum(getattr(m, nm).numel() for nm, g, _, _ in m.q_meta if g == 0)
+        n1 = sum(getattr(m, nm).numel() for nm, g, _, _ in m.q_meta if g == 1)
+        syms_g = [
+            range_decode(bs0, n0, build_spike_laplace_cdf(p0_0, b_0)),
+            range_decode(bs1, n1, build_spike_laplace_cdf(p0_1, b_1)),
+        ]
+        pos = [0, 0]
+        for (name, grp, _, _), ql in zip(m.q_meta, q_logs):
+            p = getattr(m, name)
+            cnt = p.numel()
+            s = torch.exp(ql * LOG_STEP_B)
+            vals = torch.from_numpy(
+                (syms_g[grp][pos[grp] : pos[grp] + cnt] - QMAX).astype(np.float32).reshape(tuple(p.shape)).copy()
+            ) * s
+            p.data.copy_(vals)
+            m.log_steps[name].data.copy_(ql * LOG_STEP_B)
+            pos[grp] += cnt
+        m.use_qat = False
+        m.frozen_masks = None
+        return m
+
+
+# ---------------------------------------------------------------------------
 # Evaluation, Binary Inspection & Unified 3-Stage Training Loop
 # ---------------------------------------------------------------------------
 def build_model(arch: str) -> nn.Module:
@@ -839,6 +1260,8 @@ def build_model(arch: str) -> nn.Module:
         return AwaVoice2KB(arch)
     if arch in A5V2_ARCHS:
         return AwaVoiceSub1KB(arch)
+    if arch in A5HF_ARCHS:
+        return AwaVoice500B(arch)
     raise ValueError(f"Unknown --arch {arch!r}. Choices: {ALL_ARCHS}")
 
 
@@ -849,16 +1272,21 @@ def load_binary(path: str) -> nn.Module:
         return AwaVoice2KB.from_bytes(data)
     if magic == b"A5V2":
         return AwaVoiceSub1KB.from_bytes(data)
+    if magic == b"A5HF":
+        return AwaVoice500B.from_bytes(data)
     raise ValueError(f"Unsupported binary magic {magic!r} in {path}")
 
 
 @torch.no_grad()
 def evaluate_model(model: nn.Module, cache: StratifiedAcousticCache, val_batches) -> Tuple[str, np.ndarray]:
     stats = []
+    mel_out = getattr(model, "outputs_mel_spec", False)
+    Bh_id = torch.eye(64, device=cache.Bh.device) if mel_out else cache.Bh
+    Bn_id = torch.eye(32, device=cache.Bn.device) if mel_out else cache.Bn
     for batch in val_batches:
         ids, pros, mask, raw, d, ix, x_pos, fm = batch[:8]
         f0_p, zh_p, zn_p, dr, _, _ = model.forward_batch(ids, pros, mask.float(), ix, x_pos, fm)
-        _, m = silky_native_loss(f0_p, zh_p, zn_p, dr, batch, cache.Bh, cache.Bn)
+        _, m = silky_native_loss(f0_p, zh_p, zn_p, dr, batch, Bh_id, Bn_id)
         stats.append(m)
     m = np.mean(stats, axis=0)
     extra = ""
@@ -918,8 +1346,9 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    is_sub1kb = args.arch in A5V2_ARCHS
-    cfg = A5V2_ARCHS[args.arch] if is_sub1kb else K2FN_ARCHS[args.arch]
+    is_hf = args.arch in A5HF_ARCHS
+    is_sub1kb = (args.arch in A5V2_ARCHS) or is_hf
+    cfg = A5HF_ARCHS[args.arch] if is_hf else (A5V2_ARCHS[args.arch] if args.arch in A5V2_ARCHS else K2FN_ARCHS[args.arch])
     target_b = args.target_bytes or cfg["target_bytes"]
     total_steps = args.steps or (26000 if is_sub1kb else 30000)
     peak_lr = args.lr or (5.0e-3 if is_sub1kb else 4.5e-3)
@@ -1010,7 +1439,9 @@ def main():
                 f0_p, zh_p, zn_p, dr, rate_bits, sat_pen, h_p, hd_p = model.forward_batch(
                     ids, pros, mask.float(), ix, x_pos, fm, return_hidden=True
                 )
-                loss, _ = silky_native_loss(f0_p, zh_p, zn_p, dr, batch, cache.Bh, cache.Bn)
+                Bh_l = torch.eye(64, device=device) if is_hf else cache.Bh
+                Bn_l = torch.eye(32, device=device) if is_hf else cache.Bn
+                loss, _ = silky_native_loss(f0_p, zh_p, zn_p, dr, batch, Bh_l, Bn_l)
                 if teacher_fp32 is not None:
                     with torch.no_grad():
                         _, zh_f, zn_f, _, _, _, h_f, hd_f = teacher_fp32.forward_batch(
@@ -1020,14 +1451,18 @@ def main():
                     m_f = fm.float().unsqueeze(-1)
                     l_h_sd = ((h_p - h_f).pow(2) * m_p).sum() / (m_p.sum() * h_p.shape[-1]).clamp_min(1.0)
                     l_hd_sd = ((hd_p - hd_f).pow(2) * m_f).sum() / (m_f.sum() * hd_p.shape[-1]).clamp_min(1.0)
-                    l_v_sd = (((zh_p - zh_f) @ cache.Bh).pow(2).mean(-1) * fm.float()).sum() / fm.float().sum().clamp_min(1.0)
-                    l_n_sd = (((zn_p - zn_f) @ cache.Bn).pow(2).mean(-1) * fm.float()).sum() / fm.float().sum().clamp_min(1.0)
+                    dv_sd = (zh_p - zh_f) if is_hf else ((zh_p - zh_f) @ cache.Bh)
+                    dn_sd = (zn_p - zn_f) if is_hf else ((zn_p - zn_f) @ cache.Bn)
+                    l_v_sd = (dv_sd.pow(2).mean(-1) * fm.float()).sum() / fm.float().sum().clamp_min(1.0)
+                    l_n_sd = (dn_sd.pow(2).mean(-1) * fm.float()).sum() / fm.float().sum().clamp_min(1.0)
                     r_term = (lam * rate_bits) if model.frozen_masks is None else (lam3 * rate_bits)
                     w_h, w_hd = (0.9, 1.6) if is_sub1kb else (1.0, 1.8)
                     loss = loss + w_h * l_h_sd + w_hd * l_hd_sd + 0.8 * l_v_sd + 1.5 * l_n_sd + r_term + 0.08 * sat_pen
             loss.backward()
             nn.utils.clip_grad_norm_(ps, 1.5)
             opt.step()
+            if hasattr(model, "clamp_outv_deltas"):
+                model.clamp_outv_deltas()
             step += 1
             torch._foreach_lerp_(ema, [p.detach() for p in ps], 1.0 - min(0.9985, step / (step + 100.0)))
 

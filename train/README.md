@@ -1,6 +1,6 @@
 # awa-tts Training Scripts (`train/`)
 
-`awa-tts` の音声モデル（`K2FN` 1.5–2.0 KB / `A5V2` 512–768 B）およびスタンドアローン漢字 G2P モデル（`AG2U` 5.5–6.3 KB）を学習・ビルドするための汎用・自己完結スクリプト群です。  
+`awa-tts` の音声モデル（`K2FN` 1.5–2.0 KB / `A5V2` 512–768 B / `A5HF` 500 B）およびスタンドアローン漢字 G2P モデル（`AG2U` 5.5–6.3 KB）を学習・ビルドするための汎用・自己完結スクリプト群です。  
 出力バイナリはそのまま `./awa-tts`・`./awa-g2p`・`web/awa_tts.wasm`・`web/awa_g2p.wasm` で動作します。
 
 ## 構成
@@ -23,6 +23,8 @@
 | `754b` | `A5V2` | `768 B` | 共有 ConvNeXt(`D=16, H=28, L=4+8`), 0 B 物理事前分布, 2 グループ CDF, Mel-DCT `20v+12n`（`awa-voice-754b.a5v2` 相当） |
 | `640b` | `A5V2` | `640 B` | 共有 ConvNeXt(`D=14, H=24, L=4+8`), Mel-DCT `20v+10n` |
 | `512b` | `A5V2` | `512 B` | 共有 ConvNeXt(`D=12, H=20, L=4+8`), Mel-DCT `18v+10n` |
+| `500b` | `A5HF` | `512 B` | Tied-Sign Hopfield FFN(`D=14, H=24, L=4+8`), 0 B 調音結合事前分布, 4-bit 差分スケール（`awa-voice-500b.a5hf` 相当） |
+| `500b_untied` | `A5HF` | `512 B` | 最適密度 5-bit ConvNeXt(`D=12, H=16, L=4+8`), 0 B 調音結合事前分布 |
 
 ### 入力キャッシュ（`.pt`）のフォーマット
 
@@ -57,9 +59,17 @@ python3 train/train_voice.py \
   --steps 26000 \
   --out-dir out
 
+# 500 B 級（A5HF Tied-Sign Hopfield FFN）を学習
+python3 train/train_voice.py \
+  --arch 500b \
+  --cache data/acoustic_cache.pt \
+  --steps 30000 \
+  --out-dir out
+
 # 既存バイナリの構造検査＆ビット完全一致ラウンドトリップ検証
 python3 train/train_voice.py --verify-bin models/awa-voice-2kb.k2fn
 python3 train/train_voice.py --verify-bin models/awa-voice-754b.a5v2
+python3 train/train_voice.py --verify-bin models/awa-voice-500b.a5hf
 ```
 
 > 話者固有の声門位相分散（16 係数または 12 係数）を使いたい場合は `--glottal-phase phase.npy` で指定できます（省略時はウォームなデフォルト声門位相を使用）。

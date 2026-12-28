@@ -365,6 +365,115 @@ def build_analytic_spectral_prior(ch: int, cn: int) -> Tuple[np.ndarray, np.ndar
     return P_h, P_n
 
 
+def build_analytic_spectral_prior_mel(n_mh: int = 64, n_mn: int = 32) -> Tuple[np.ndarray, np.ndarray]:
+    """Zero-byte Japanese vocal-tract physical spectrum directly in Mel-64 (voiced) & Mel-32 (noise)."""
+    mel_max = math.log1p(12000.0 / 700.0)
+    mel_h = np.linspace(0.0, mel_max, n_mh, dtype=np.float64)
+    hz_h = 700.0 * np.expm1(mel_h)
+    mel_n = np.linspace(0.0, mel_max, n_mn, dtype=np.float64)
+    hz_n = 700.0 * np.expm1(mel_n)
+
+    def bump(hz_arr, center_hz, bw_mel, amp):
+        m = np.log1p(hz_arr / 700.0) / mel_max
+        mc = math.log1p(center_hz / 700.0) / mel_max
+        return amp * np.exp(-0.5 * ((m - mc) / bw_mel) ** 2)
+
+    mh_n = mel_h / mel_max
+    mn_n = mel_n / mel_max
+    sh = np.zeros((VOCAB, n_mh), dtype=np.float64)
+    sn = np.zeros((VOCAB, n_mn), dtype=np.float64)
+
+    for idx in [0, 1, 2, 3, 4, 5, 6, 7, 36]:
+        sh[idx] = -5.5
+        sn[idx] = -4.5
+    vowels = {8: (820, 1400, 2850), 9: (320, 2550, 3300), 10: (370, 1450, 2650), 11: (540, 2150, 2950), 12: (520, 980, 2750)}
+    for vid, (f1, f2, f3) in vowels.items():
+        sh[vid] = 1.6 - 3.6 * mh_n + bump(hz_h, f1, 0.065, 2.2) + bump(hz_h, f2, 0.075, 1.7) + bump(hz_h, f3, 0.080, 0.9)
+        sn[vid] = -1.8 + 0.8 * mn_n + bump(hz_n, f2, 0.12, 0.7)
+        sh[vid + 5] = -4.0
+        sn[vid + 5] = -1.2 + 1.2 * mn_n + bump(hz_n, f2, 0.12, 1.4) + bump(hz_n, f3, 0.12, 1.0)
+    for nid in [24, 28, 35, 45, 46]:
+        sh[nid] = 1.0 - 4.8 * mh_n + bump(hz_h, 300, 0.08, 2.2) + bump(hz_h, 1200, 0.10, 0.8)
+        sn[nid] = -2.8 - 0.5 * mn_n
+    for lid in [29, 30, 31, 47]:
+        sh[lid] = 0.8 - 3.8 * mh_n + bump(hz_h, 420, 0.09, 1.5) + bump(hz_h, 1650, 0.11, 1.1)
+        sn[lid] = -2.2 + 0.3 * mn_n
+    for zid in [19, 21, 23, 26, 33, 34, 41, 43, 50, 52]:
+        sh[zid] = -0.8 - 4.2 * mh_n + bump(hz_h, 280, 0.09, 1.6)
+        fric_f = 5200 if zid == 21 else (3600 if zid == 33 else 2200)
+        sn[zid] = -1.6 + bump(hz_n, fric_f, 0.14, 1.8)
+    for kid in [18, 22, 27, 40, 44, 49, 51]:
+        sh[kid] = -4.2
+        burst_f = 2600 if kid in (18, 40, 51) else (4200 if kid in (22, 49) else 1500)
+        sn[kid] = -1.4 + bump(hz_n, burst_f, 0.16, 1.8)
+    fric_c = {20: 6800, 39: 6200, 37: 3800, 38: 4000, 25: 2200, 42: 3200, 32: 2600, 48: 3000}
+    for fid, cf in fric_c.items():
+        sh[fid] = -4.6
+        sn[fid] = -1.0 + 1.0 * mn_n + bump(hz_n, cf, 0.15, 2.8)
+    sh -= sh.mean(axis=0, keepdims=True)
+    sn -= sn.mean(axis=0, keepdims=True)
+    return sh.astype(np.float32), sn.astype(np.float32)
+
+
+def build_duration_prior_56() -> np.ndarray:
+    """Zero-byte Japanese phoneme log1p(d) duration prior."""
+    p = np.full(VOCAB, 1.20, dtype=np.float32)
+    p[[0, 3, 4]] = 1.60
+    p[[1, 2]] = 2.85
+    p[[5, 6, 7]] = 3.50
+    p[[8, 9, 10, 11, 12]] = 2.40
+    p[[13, 14, 15, 16, 17]] = 2.20
+    p[[35, 36]] = 2.15
+    p[[20, 25, 32, 37, 38, 39, 42, 48]] = 1.32
+    p -= 1.80
+    return p
+
+
+def build_cheb_layer_basis(n_loops: int) -> np.ndarray:
+    """Zero-byte 3-dim Chebyshev layer basis [1, t, 2t^2 - 1] for t in [-1, 1]."""
+    t = np.linspace(-1.0, 1.0, n_loops, dtype=np.float32)
+    return np.stack([np.ones_like(t), t, 2.0 * t * t - 1.0], axis=-1)
+
+
+def fujisaki_f0_prior(pros: torch.Tensor) -> torch.Tensor:
+    """Zero-byte deterministic Japanese Fujisaki pitch contour prior -> (B, L, 3)."""
+    p_lo, p_hi, p_fl = pros[..., 1], pros[..., 2], pros[..., 3]
+    decl = -0.14 * pros[..., 4] - 0.12 * pros[..., 8] - 0.08 * pros[..., 9]
+    q_rise = 0.28 * pros[..., 10]
+    c0 = decl - 0.08 * p_lo + 0.10 * p_hi + 0.16 * p_fl
+    c1 = decl - 0.08 * p_lo + 0.12 * p_hi + 0.14 * p_fl + 0.4 * q_rise
+    c2 = decl - 0.09 * p_lo + 0.10 * p_hi - 0.04 * p_fl + q_rise
+    return torch.stack([c0, c1, c2], dim=-1)
+
+
+def coarticulate_prior(x: torch.Tensor, kern: torch.Tensor) -> torch.Tensor:
+    """Zero-byte 5-tap symmetric exponential coarticulation smoothing along time (B, T, C)."""
+    B, T, C = x.shape
+    xt = F.pad(x.transpose(1, 2).reshape(B * C, 1, T), (2, 2), mode="replicate")
+    return F.conv1d(xt, kern).reshape(B, C, T).transpose(1, 2)
+
+
+def pack_i4_deltas(ql_vec: np.ndarray) -> bytes:
+    """Pack per-channel int8 log_steps (even len) as 1 B base + len/2 B signed 4-bit deltas (-7..+7)."""
+    base = int(np.clip(round(float(np.median(ql_vec))), -127, 127))
+    d = np.clip(ql_vec - base, -7, 7).astype(np.int32)
+    packed = bytearray(len(d) // 2)
+    for i in range(0, len(d), 2):
+        packed[i // 2] = (int(d[i] + 8) & 0x0F) | ((int(d[i + 1] + 8) & 0x0F) << 4)
+    return struct.pack("<b", base) + bytes(packed)
+
+
+def unpack_i4_deltas(data: bytes, at: int, ch: int) -> Tuple[np.ndarray, int]:
+    base = struct.unpack_from("<b", data, at)[0]; at += 1
+    out = np.zeros(ch, dtype=np.float32)
+    for i in range(0, ch, 2):
+        b = data[at + i // 2]
+        out[i] = float(base + (b & 0x0F) - 8)
+        out[i + 1] = float(base + ((b >> 4) & 0x0F) - 8)
+    at += ch // 2
+    return out, at
+
+
 # ---------------------------------------------------------------------------
 # Exact 30-Bit Integer Range Coder & 2-Byte Spike-and-Laplace Prior
 # ---------------------------------------------------------------------------

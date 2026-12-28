@@ -2,11 +2,11 @@
 
 **米粒（`kome-tts` 15.8 KB）より小さな「粟粒」サイズの日本語音声合成**
 
-- **音声モデル：`2,016 B (1.97 KB)`（高音質）＆ `754 B (0.74 KB)`（極小）** — `chibi-tts` (3.1 MB) から **最大 99.98% 削減（約 4,100 分の 1）**
+- **音声モデル：`2,016 B (1.97 KB)`（高音質）・`754 B (0.74 KB)`（極小）・`500 B (0.49 KB)`（極限実験）** — `chibi-tts` (3.1 MB) から **最大 99.984% 削減（約 6,200 分の 1）**
 - **スタンドアローン漢字 G2P モデル：わずか `5,619 B (5.49 KB)`** — 漢字混じり日本語 → 読み＋アクセントを外部辞書なしで変換
-- **全 AI モデル合計：`6,373 B (6.22 KB)`（754 B 音声時）〜 `7,635 B (7.46 KB)`（2 KB 音声時）**
-- **超軽量ゼロ依存ランタイム** — Freestanding C++20 WebAssembly **54.3 KB**（gzip **23.2 KB**）／ネイティブバイナリ **83.4〜100 KB**、100% オフライン・**ブラウザでリアルタイム 200 倍速（RTF 0.005x）**
-- **ビルド時ボコーダ音質スケーリング** — 同じ `2 KB` / `754 B` モデルのまま、**Tier 3（24 kHz Real-FFT 最高音質）**・**Tier 2（ゼロ FFT MCU 向け・928 倍速）**・**Tier 1（ゼロ FFT レトロ APU 直結・1,257 倍速）** をビルド時フラグで切替可能
+- **全 AI モデル合計：`6,119 B (5.98 KB)`（500 B 音声時）／`6,373 B (6.22 KB)`（754 B 音声時）／`7,635 B (7.46 KB)`（2 KB 音声時）**
+- **超軽量ゼロ依存ランタイム** — Freestanding C++20 WebAssembly **62.4 KB**（gzip **25.3 KB**）／ネイティブバイナリ **~100 KB**、100% オフライン・**ブラウザでリアルタイム 150〜200 倍速**
+- **ビルド時ボコーダ音質スケーリング** — 同じ `2 KB` / `754 B` / `500 B` モデルのまま、**Tier 3（24 kHz Real-FFT 最高音質）**・**Tier 2（ゼロ FFT MCU 向け）**・**Tier 1（ゼロ FFT レトロ APU 直結）** をビルド時フラグで切替可能
 
 ---
 
@@ -20,6 +20,7 @@
 | `kome-min` | 15.8 KB | 派生元インスピレーション |
 | **`models/awa-voice-2kb.k2fn`** | **2,016 B (1.97 KB)** | 推奨 2 KB 音声モデル（分離 Enc/Dec・16係数声門位相・`sat15=0`） |
 | **`models/awa-voice-754b.a5v2`** | **754 B (0.74 KB)** | 極小サブ 1 KB 音声モデル（0 B 物理ホルマント事前分布・2 グループ算術符号化・`sat15=0`） |
+| **`models/awa-voice-500b.a5hf`** | **500 B (0.49 KB)** | 極限実験 500 B 音声モデル（Tied-Sign Hopfield FFN・0 B 調音結合事前分布・4-bit 差分スケール・`sat15=0`） |
 | `models/awa-voice-2kb-s1.k2fn` | 2,033 B (1.99 KB) | 共有 ConvNeXt 版 2 KB 音声モデル |
 | **`models/awa-g2p-5kb.ag2u`** | **5,619 B (5.49 KB)** | 最小スタンドアローン漢字 G2P＋アクセント（1,050 字・未知文 90.65%） |
 | `models/awa-g2p.ag2u` | 6,377 B (6.23 KB) | バランス版漢字 G2P＋アクセント（1,200 字・未知文 92.00%） |
@@ -28,10 +29,10 @@
 
 | ランタイム | 音声エンジン | 漢字 G2P エンジン | エンジン合計 | モデル込み合計 |
 |---|---:|---:|---:|---:|
-| **WebAssembly**（生） | 37.8 KB (`38,683 B`) | 16.5 KB (`16,907 B`) | **54.3 KB** | **60.5 KB** (754 B) / **61.7 KB** (2 KB) |
-| **WebAssembly**（gzip） | 15.6 KB (`15,956 B`) | 7.6 KB (`7,824 B`) | **23.2 KB** | **29.4 KB** (754 B) / **30.6 KB** (2 KB) |
-| **Native Tier 3 (HQ)** | 66.3 KB (`67,928 B`) | 33.4 KB (`34,168 B`) | **99.7 KB** | **106 KB** |
-| **Native Tier 2/1 (Zero-FFT)** | 50.1 KB (`51,256 B`) | 33.4 KB (`34,168 B`) | **83.4 KB** | **89.7 KB** |
+| **WebAssembly**（生） | 45.9 KB (`47,032 B`) | 16.5 KB (`16,907 B`) | **62.4 KB** | **68.4 KB** (500 B) / **68.7 KB** (754 B) / **69.9 KB** (2 KB) |
+| **WebAssembly**（gzip） | 17.7 KB (`18,120 B`) | 7.6 KB (`7,829 B`) | **25.3 KB** | **31.3 KB** (500 B) / **31.6 KB** (754 B) / **32.8 KB** (2 KB) |
+| **Native Tier 3 (HQ)** | 66.4 KB (`67,944 B`) | 33.4 KB (`34,168 B`) | **99.7 KB** | **106 KB** |
+| **Native Tier 2/1 (Zero-FFT)** | 66.2 KB (`67,784 B`) | 33.4 KB (`34,168 B`) | **99.6 KB** | **106 KB** |
 
 > ブラウザ WASM 実測速度: G2P `0.1–0.2 ms`・TTS `15–18 ms`（**RTF 0.005–0.006x**／リアルタイムの約 **175〜210 倍速**）
 
@@ -89,6 +90,10 @@ make native
 ./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-754b.a5v2 \
   "おはようございます。今日もいい天気ですね。" out_754b.wav
 
+# 2c. 極限実験 500 B 音声モデルを使う場合（5,619 B G2P + 500 B 音声 = 5.98 KB）
+./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-500b.a5hf \
+  "おはようございます。今日もいい天気ですね。" out_500b.wav
+
 # 3. 漢字入力・macOS 標準 CFStringTokenizer（G2P モデル 0 B）
 ./awa-tts --g2p ./awa-g2p-cf cf models/awa-voice-2kb.k2fn \
   "朝の駅は人が多くて、改札を出るまでに5分もかかった。" out.wav
@@ -122,6 +127,10 @@ make native
   - **2 グループ Spike-and-Laplace 算術符号化**: 密な小ヘッド群（Group 0: 580 パラメータ・ゼロ率 38.3% → `275 B`）と疎な大行列群（Group 1: 1,920 パラメータ・ゼロ率 78.7% → `409 B`）で別々の 2 バイト確率モデル `(p0, β)` を最適化し、エントロピー符号化効率を最大化
   - **0 バイト物理ホルマント／摩擦音事前分布 (`prior_h`, `prior_n`)**: 日本語 5 母音の F1/F2/F3・鼻音・摩擦音帯域・無音床を数式で決定論的生成し、ネットワークは話者固有の声色と調音結合の残差のみを学習
   - **低ランク韻律入力 (`pros_u 16×4 @ pros_v 4×16`)＋最適密度共有 ConvNeXt (`D=16, H=28`, 4+8 ループ, `sat15=0`)**: 全 2,500 パラメータ中 767 非ゼロ重み（ゼロ率 69.3%）を高密度に活用
+- **極限実験音声モデル（500 B / `A5HF`）**:
+  - **Tied-Sign Hopfield FFN (`h += (ReLU(r @ w1) * ffn_s) @ w1^T`)**: FFN 出力行列 `w2` を 0 バイト化し、`w1` の転置と 24 個の符号付きゲイン `ffn_s`（興奮性＋抑制性）を共有。`D=14, H=24` の共有 ConvNeXt を 5-bit 精度のまま **ぴったり 500 バイト** に圧縮（推論時はロード時に `w2` へ畳み込み、ランタイム追加コストゼロ）
+  - **メタデータ 60 B 化＋4-bit 差分パック per-channel スケール**: `out_v`（18 チャネル）の対数スケールを基準 1 B＋4-bit 差分 9 B（計 10 B）に圧縮し、層変調も 0 バイト Chebyshev 基底 `L_emb (12×3) @ film_w (3×28)` へ置換
+  - **0 バイト調音結合（Coarticulated）物理スペクトル事前分布＋Fujisaki 抑揚・継続長事前分布**: 音素ごとの物理ホルマント分布を 5-tap 指数カーネル `[0.10, 0.22, 0.36, 0.22, 0.10]` で時間平滑化してからニューラル残差を加算。加えて `D=24` 大型 FP32 教師モデルからの出力・中間表現蒸留と NHV 型スペクトル収束＋ホルマント勾配損失で学習
 - **漢字 G2P モデル（5,619 B / `AG2U`）**:
   - 4 階層前方圧縮（Front-Coding）読みプール＋0 バイト音訓形態則
   - 2 候補漢字の **Flip-Default（値 0 bit 化）** ＋衝突除去済み 16-bit 文脈キーの Golomb-Rice 差分符号化
@@ -216,6 +225,9 @@ python3 train/train_voice.py --arch 2kb --cache data/acoustic_cache.pt --out-dir
 # 754 B 音声モデル（A5V2）の学習（512b / 640b も指定可能）
 python3 train/train_voice.py --arch 754b --cache data/acoustic_cache.pt --out-dir out
 
+# 500 B 音声モデル（A5HF Tied-Sign Hopfield FFN）の学習
+python3 train/train_voice.py --arch 500b --cache data/acoustic_cache.pt --out-dir out
+
 # スタンドアローン漢字 G2P モデル（AG2U）の構築
 python3 train/build_g2p.py --corpus data/corpus_readings.jsonl --dict data/kanji_dict.json --out out/awa-g2p.ag2u
 ```
@@ -225,7 +237,8 @@ python3 train/build_g2p.py --corpus data/corpus_readings.jsonl --dict data/kanji
 ## デモ動画
 
 - [demo/awa_tts_demo.mp4](demo/awa_tts_demo.mp4): `awa-voice-2kb.k2fn` (2.0 KB) + `awa-g2p-5kb.ag2u` (5.5 KB) の紹介動画（1080p 60fps）
-- [demo/awa_tts_compare_2kb_vs_754b.mp4](demo/awa_tts_compare_2kb_vs_754b.mp4): **`2.0 KB (2,016 B)` vs `754 B` の同一セリフ聴き比べ比較動画**（1080p 60fps）
+- [demo/awa_tts_compare_2kb_vs_754b.mp4](demo/awa_tts_compare_2kb_vs_754b.mp4): `2.0 KB (2,016 B)` vs `754 B` の同一セリフ聴き比べ比較動画（1080p 60fps）
+- [demo/awa_tts_compare_2kb_754b_500b.mp4](demo/awa_tts_compare_2kb_754b_500b.mp4): **`2.0 KB (2,016 B)` vs `754 B` vs `500 B` の 3 モデル聴き比べ比較動画**（1080p 60fps）
 
 ---
 

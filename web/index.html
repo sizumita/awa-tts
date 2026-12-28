@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>awa-tts — 2 KB / 754 B Japanese TTS + 5.5 KB Kanji G2P (WASM Live Demo)</title>
-<meta name="description" content="2,016-byte & 754-byte Japanese neural TTS + 5,619-byte standalone Kanji G2P running 100% client-side in WebAssembly.">
+<title>awa-tts — 2 KB / 754 B / 500 B Japanese TTS + 5.5 KB Kanji G2P (WASM Live Demo)</title>
+<meta name="description" content="2,016-byte, 754-byte & 500-byte Japanese neural TTS + 5,619-byte standalone Kanji G2P running 100% client-side in WebAssembly.">
 <style>
   :root {
     --bg: #2e4031;
@@ -396,7 +396,7 @@
       </svg>
       <div>
         <div class="brand-title">awa-tts</div>
-        <div class="brand-sub">2 KB / 754 B 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
+        <div class="brand-sub">2 KB / 754 B / 500 B 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
       </div>
     </div>
     <div class="top-right">
@@ -448,6 +448,7 @@
         <select id="voiceMode">
           <option value="2kb" selected>awa-voice-2kb.k2fn (2.0 KB / 高音質)</option>
           <option value="754b">awa-voice-754b.a5v2 (754 B / 極小)</option>
+          <option value="500b">awa-voice-500b.a5hf (500 B / 極限実験)</option>
         </select>
         <span class="mode-label">漢字G2P:</span>
         <select id="g2pMode">
@@ -480,7 +481,7 @@
   </main>
 
   <section class="card compare-card">
-    <h2>モデルサイズ比較（chibi-tts 3.1 MB → awa-tts 2.0 KB / 754 B = 最大 99.98% 削減）</h2>
+    <h2>モデルサイズ比較（chibi-tts 3.1 MB → awa-tts 2.0 KB / 754 B / 500 B = 最大 99.984% 削減）</h2>
     <div class="bar-row">
       <span class="bar-name">chibi-tts</span>
       <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
@@ -501,10 +502,15 @@
       <div class="bar-track"><div class="bar-fill awa" style="width: 1.2%"></div></div>
       <span class="bar-size">754 B</span>
     </div>
+    <div class="bar-row highlight">
+      <span class="bar-name">awa-tts (500 B)</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 0.8%"></div></div>
+      <span class="bar-size">500 B</span>
+    </div>
     <div class="bar-row">
-      <span class="bar-name">754 B + 5.5 KB G2P</span>
-      <div class="bar-track"><div class="bar-fill awa" style="width: 6.4%"></div></div>
-      <span class="bar-size">6.2 KB</span>
+      <span class="bar-name">500 B + 5.5 KB G2P</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 6.1%"></div></div>
+      <span class="bar-size">6.0 KB</span>
     </div>
   </section>
 
@@ -565,16 +571,20 @@
     statusDot.className = 'hud-dot' + (state === 'ready' ? ' ready' : state === 'err' ? ' err' : '');
   }
 
+  const VOICE_META = {
+    '2kb':  { url: './models/awa-voice-2kb.k2fn',  label: '音声モデル (K2FN)', sub: '1.97 KB — 24 kHz ニューラルTTS', name: 'awa-voice-2kb.k2fn' },
+    '754b': { url: './models/awa-voice-754b.a5v2', label: '音声モデル (A5V2)', sub: '0.74 KB — 極小 24 kHz ニューラルTTS', name: 'awa-voice-754b.a5v2' },
+    '500b': { url: './models/awa-voice-500b.a5hf', label: '音声モデル (A5HF)', sub: '0.49 KB — 極限実験 500 B Tied-Sign Hopfield', name: 'awa-voice-500b.a5hf' },
+  };
+
   function updateByteCards() {
-    const is754 = voiceMode.value === '754b';
-    $('voiceLabel').textContent = is754 ? '音声モデル (A5V2)' : '音声モデル (K2FN)';
+    const vm = VOICE_META[voiceMode.value] || VOICE_META['2kb'];
+    $('voiceLabel').textContent = vm.label;
     $('voiceBytes').textContent = sizes.voiceModel.toLocaleString() + ' B';
-    $('voiceSub').textContent = is754
-      ? '0.74 KB — 極小 24 kHz ニューラルTTS'
-      : '1.97 KB — 24 kHz ニューラルTTS';
-    $('speakingModel').textContent = is754
-      ? `awa-voice-754b.a5v2 (${sizes.voiceModel.toLocaleString()} B)`
-      : `awa-voice-2kb.k2fn (${(sizes.voiceModel / 1024).toFixed(2)} KB)`;
+    $('voiceSub').textContent = vm.sub;
+    $('speakingModel').textContent = voiceMode.value === '2kb'
+      ? `${vm.name} (${(sizes.voiceModel / 1024).toFixed(2)} KB)`
+      : `${vm.name} (${sizes.voiceModel.toLocaleString()} B)`;
     const g2pSz = g2pMode.value === 'off' ? 0 : sizes.g2pModel;
     $('g2pBytes').textContent = g2pSz ? (g2pSz.toLocaleString() + ' B') : '0 B (OFF)';
     $('g2pSub').textContent = g2pSz
@@ -591,8 +601,8 @@
   }
 
   async function loadVoiceModel(key) {
-    const url = key === '754b' ? './models/awa-voice-754b.a5v2' : './models/awa-voice-2kb.k2fn';
-    const bytes = await fetchBytes(url);
+    const vm = VOICE_META[key] || VOICE_META['2kb'];
+    const bytes = await fetchBytes(vm.url);
     sizes.voiceModel = bytes.length;
     const tex = ttsMod.exports;
     tex.wasm_reset_all();
