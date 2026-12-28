@@ -114,8 +114,14 @@ make native
 
 - **音声モデル（2,016 B / `K2FN`）**:
   - 0 バイト調音素性（24 次元）＋0 バイト韻律特徴 v2（16 次元・読点前母音保持）＋0 バイト Mel-DCT 基底（24v + 12n）
-  - 帯域別 per-channel 量子化スケール＋Rate-Distortion 5-bit スパイク＆スラブ算術符号化
-  - Stage-3 Freeze-Mask 学習（`λ=0`・学習可能スケール・反飽和 `sat15=0`）＋線形パワー帯域バランス損失＋16 係数大音量声門位相分散
+  - 分離 Encoder（4 ループ・`D=22, H=28, k=5`）＋Decoder（8 ループ・`D=22, H=48, k=7`）＋共有低ランク FiLM（`gb_u 24×6 @ gb_v 6×22`）
+  - 帯域別 per-channel 量子化スケール（158 B）＋Rate-Distortion 5-bit スパイク＆スラブ算術符号化（5,812 パラメータ中 1,996 非ゼロ・ゼロ率 65.7%）
+  - Stage-3 Freeze-Mask 学習（`λ=0`・学習可能スケール・反飽和 `sat15=0`）＋線形パワー 5 帯域バランス損失＋16 係数大音量声門位相分散
+- **極小音声モデル（754 B / `A5V2`）**:
+  - **メタデータ 70 B への極限圧縮（2 KB 版の 313 B から 243 B 削減）**: `mcep_ac`・`f0_lin`・`dur_lin` も算術符号化ストリームへ統合し、DC 成分のみ `mcep_dc`（4 B f16）で分離。声門位相は 12 係数 4-bit 圧縮（8 B）、量子化スケールは `out_v` のみチャネル別（20 B）で他はテンソル単位（17 B）
+  - **2 グループ Spike-and-Laplace 算術符号化**: 密な小ヘッド群（Group 0: 580 パラメータ・ゼロ率 38.3% → `275 B`）と疎な大行列群（Group 1: 1,920 パラメータ・ゼロ率 78.7% → `409 B`）で別々の 2 バイト確率モデル `(p0, β)` を最適化し、エントロピー符号化効率を最大化
+  - **0 バイト物理ホルマント／摩擦音事前分布 (`prior_h`, `prior_n`)**: 日本語 5 母音の F1/F2/F3・鼻音・摩擦音帯域・無音床を数式で決定論的生成し、ネットワークは話者固有の声色と調音結合の残差のみを学習
+  - **低ランク韻律入力 (`pros_u 16×4 @ pros_v 4×16`)＋最適密度共有 ConvNeXt (`D=16, H=28`, 4+8 ループ, `sat15=0`)**: 全 2,500 パラメータ中 767 非ゼロ重み（ゼロ率 69.3%）を高密度に活用
 - **漢字 G2P モデル（5,619 B / `AG2U`）**:
   - 4 階層前方圧縮（Front-Coding）読みプール＋0 バイト音訓形態則
   - 2 候補漢字の **Flip-Default（値 0 bit 化）** ＋衝突除去済み 16-bit 文脈キーの Golomb-Rice 差分符号化
@@ -123,6 +129,96 @@ make native
 - **推論エンジン（Zero-STL C++20 / Freestanding WASM）**:
   - STL・例外・RTTI を使わない単一ファイル実装（`-fno-exceptions -fno-rtti -nostdlib++`）
   - WASM 版は `-nostdlib`＋最小バンプアロケータ（[src/awa_wasm_shim.h](src/awa_wasm_shim.h)）のみで動作し、libc オーバーヘッドを排除
+
+---
+
+## モデル内部構造（2,016 B / `K2FN`）
+
+推奨モデル [models/awa-voice-2kb.k2fn](models/awa-voice-2kb.k2fn)（`K2FN` `aid=1`, 分離 Enc/Dec `D=22`）の推論フロー全体図です。入力素性・音素因子行列・Mel-DCT 基底はすべて 0 バイトの数式生成で、学習済み重み（5,812 パラメータ）は 5-bit（`-15..+15`）算術符号化ストリームとして `1,703 B` に収まっています。
+
+```mermaid
+flowchart TD
+    IN["入力: Phoneme ID (0..55) & Pitch Accent (0..3)"]
+    ART["0 B 調音素性行列 (56x24 -> 24d)"]
+    PROS["0 B 韻律特徴 v2 (16d: アクセント・下がり目・読点保持)"]
+    IN --> ART
+    IN --> PROS
+
+    CAT["結合 40d -> in_proj (40->22) + RMSNorm"]
+    ART --> CAT
+    PROS --> CAT
+
+    FILM["共有低ランク FiLM: gb_u (24x6) @ gb_v (6x22) -> 12層分の (g_l, b_l)"]
+
+    subgraph ENC["Encoder (4 ループ, dilation = 1, 2, 4, 1)"]
+        E1["RMSNorm -> FiLM (g_l, b_l)"]
+        E2["DWConv1d (D=22, k=5) -> Linear (22->28) -> ReLU -> Linear (28->22) + Residual"]
+        E1 --> E2
+    end
+    CAT --> E1
+    FILM -.-> E1
+
+    DUR["継続長予測: 0 B 36->56 base_dur + h @ dur_w (22->2) + pros @ dur_lin (16->2) + durb"]
+    E2 --> DUR
+    PROS --> DUR
+
+    LR["Length Regulator (音素 -> T フレーム展開) + x_pos (4->22) + RMSNorm"]
+    E2 --> LR
+    DUR --> LR
+
+    subgraph DEC["Decoder (8 ループ・分離重み, dilation = 1, 2, 4, 1, 2, 4, 1, 2)"]
+        D1["RMSNorm -> FiLM (g_l, b_l)"]
+        D2["DWConv1d (D=22, k=7) -> Linear (22->48) -> ReLU -> Linear (48->22) + Residual"]
+        D1 --> D2
+    end
+    LR --> D1
+    FILM -.-> D1
+
+    F0["二段階 Bezier F0: (pros @ f0_lin + h @ f0_h) -> 二次ベジェ -> 非対称指数平滑 (f0_tau) + hd @ f0_d + f0_bias"]
+    E2 --> F0
+    PROS --> F0
+    D2 --> F0
+
+    OUTV["有声ヘッド: hd @ out_v (22->24) * scale_h + mu_h"]
+    OUTN["息・ノイズヘッド: hd @ out_n (22->12) * scale_n + mu_n"]
+    D2 --> OUTV
+    D2 --> OUTN
+
+    DCT["0 B Mel-DCT 基底 (24->257 有声, 12->129 ノイズ) + 16係数 大音量声門位相分散"]
+    OUTV --> DCT
+    OUTN --> DCT
+
+    VOC["24 kHz ボコーダ (Tier 3 Real-FFT / Tier 2 Zero-FFT Wavetable / Tier 1 APU) -> PCM WAV"]
+    F0 --> VOC
+    DCT --> VOC
+```
+
+### `awa-voice-2kb.k2fn`（2,016 B）バイナリ内訳
+
+| セクション | サイズ | 内容 |
+|---|---:|---|
+| 固定ヘッダ・8-bit 小ヘッド | `153 B` | Magic/ID (`5 B`), `durb/f0_bias` f16 (`6 B`), `f0_tau` (`2 B`), `mcep_mean[36]` (`38 B`), `glottal_phase[16]` (`18 B`), `f0_lin[16×3]` (`50 B`), `dur_lin[16×2]` (`34 B`) |
+| チャネル別対数スケール | `158 B` | `in_proj` / `dw` / `w2` / `out_v` / `out_n` / `dur_w` / `f0_h` 等の int8 対数ステップ（`LOG_STEP=0.038`） |
+| 確率モデルヘッダ | `2 B` | Spike-and-Laplace CDF パラメータ `(p0, β)` |
+| 算術符号化 5-bit 重み | `1,703 B` | 5,812 パラメータ（非ゼロ 1,996・ゼロ率 65.7%・`sat15=0`、30-bit レンジ符号化） |
+| **合計** | **`2,016 B`** | **1.97 KB（厳密 2 KB 以下）** |
+
+---
+
+## 学習・モデル構築（`train/`）
+
+`train/` ディレクトリに、自己完結・汎用化した学習スクリプト一式（`PyTorch` + `NumPy` のみ、外部リポジトリ依存なし）を収録しています。データセット形式やオプションの詳細は [train/README.md](train/README.md) を参照してください。
+
+```bash
+# 2,016 B 音声モデル（K2FN）の学習
+python3 train/train_voice.py --arch 2kb --cache data/acoustic_cache.pt --out-dir out
+
+# 754 B 音声モデル（A5V2）の学習（512b / 640b も指定可能）
+python3 train/train_voice.py --arch 754b --cache data/acoustic_cache.pt --out-dir out
+
+# スタンドアローン漢字 G2P モデル（AG2U）の構築
+python3 train/build_g2p.py --corpus data/corpus_readings.jsonl --dict data/kanji_dict.json --out out/awa-g2p.ag2u
+```
 
 ---
 
