@@ -1500,7 +1500,7 @@ static void vocode_zero_fft(const float* logf0, const float* zh_all, const float
     // 8 retro noise frequency divider steps (1.2 kHz .. 11 kHz)
     static const float N_HZ[8] = {1200, 1800, 2600, 3600, 4800, 6400, 8200, 10500};
 
-    // First pass: estimate global peak amplitude so 4-bit hardware volume (0..15) uses full dynamic range
+    // First pass: build DC-centered 32-sample x 4-bit Wave RAM & companded 4-bit hardware volume levels
     float max_v_amp = 1e-4f, max_n_amp = 1e-4f;
     Vec<float> frame_v_amp, frame_n_amp, frame_n_clk;
     Vec<uint8_t> wave_ram; // T * 32 4-bit samples (0..15)
@@ -1512,7 +1512,8 @@ static void vocode_zero_fft(const float* logf0, const float* zh_all, const float
         if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
         const float* zh = zh_all + t * ch;
         float h_nyq = 0.45f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
-        int n_harm = (int)(4200.0f / f_cur); if (n_harm < 2) n_harm = 2; if (n_harm > 14) n_harm = 14;
+        // Band-limit strictly below 32-sample Nyquist (< 12 harmonics & < 3.6 kHz) to prevent foldover distortion!
+        int n_harm = (int)(3600.0f / f_cur); if (n_harm < 2) n_harm = 2; if (n_harm > 12) n_harm = 12;
         float norm_h = std::sqrt(2.0f / h_nyq);
         float wt[WT_N]; std::memset(wt, 0, sizeof(wt));
         for (int m = 1; m <= n_harm; m++) {
@@ -1528,26 +1529,28 @@ static void vocode_zero_fft(const float* logf0, const float* zh_all, const float
             float w_step = TWO_PI * (float)m / (float)WT_N;
             float sw, cw, s0, c0;
             fast_sincosf(w_step, sw, cw);
-            fast_sincosf(gp + 0.14f * (float)(m * (m - 1)), s0, c0);
+            fast_sincosf(gp + 0.16f * (float)(m * (m - 1)), s0, c0);
             float cr = c0, sr = s0;
             for (int i = 0; i < WT_N; i++) {
                 wt[i] += amp * cr;
                 float ncr = cr * cw - sr * sw; sr = cr * sw + sr * cw; cr = ncr;
             }
         }
+        // Remove DC offset before 4-bit quantization
+        float mean = 0.0f; for (int i = 0; i < WT_N; i++) mean += wt[i]; mean *= (1.0f / (float)WT_N);
         float pk = 1e-6f;
-        for (int i = 0; i < WT_N; i++) { float a = std::fabs(wt[i]); if (a > pk) pk = a; }
+        for (int i = 0; i < WT_N; i++) { wt[i] -= mean; float a = std::fabs(wt[i]); if (a > pk) pk = a; }
         frame_v_amp[t] = pk;
         if (pk > max_v_amp) max_v_amp = pk;
-        // Quantize to authentic 4-bit unsigned Wave RAM (0..15)!
+        // Quantize to authentic 4-bit unsigned Wave RAM (0..15) with soft peak headroom
         uint8_t* wr = wave_ram.d + t * WT_N;
         for (int i = 0; i < WT_N; i++) {
-            int q = (int)std::llround((wt[i] / pk) * 7.5f + 7.5f);
+            int q = (int)std::llround((wt[i] / pk) * 7.0f + 7.5f);
             if (q < 0) q = 0; else if (q > 15) q = 15;
             wr[i] = (uint8_t)q;
         }
 
-        // CH4 LFSR Noise: pick peak energy band clock rate + RMS amplitude
+        // CH4 LFSR Noise: balanced RMS (matches +-1 square LFSR crest factor!) + peak band clock rate
         const float* zn = zn_all + t * cn;
         float p_tot = 1e-12f, best_p = -1.0f, best_hz = 4800.0f;
         for (int b = 0; b < 8; b++) {
@@ -1555,37 +1558,59 @@ static void vocode_zero_fft(const float* logf0, const float* zh_all, const float
             p_tot += pw;
             if (pw > best_p) { best_p = pw; best_hz = N_HZ[b]; }
         }
-        float na = std::sqrt(p_tot / 8.0f) * 0.85f;
+        float na = std::sqrt(p_tot / 8.0f) * 0.28f;
         frame_n_amp[t] = na;
-        frame_n_clk[t] = best_hz * 2.0f; // LFSR clock rate ~= 2 * peak freq
+        frame_n_clk[t] = best_hz * 2.0f;
         if (na > max_n_amp) max_n_amp = na;
     }
 
-    // Second pass: Hardware-accurate 2-channel APU synthesis (CH3 4-bit Wave RAM + CH4 15-bit LFSR)!
+    // Second pass: Hardware-accurate 2-channel APU synthesis + authentic DAC RC output filter
     double ph = 0.0, n_acc = 0.0;
     uint16_t lfsr15 = 0x7FFFu;
-    float lfsr_out = 1.0f;
+    float lfsr_out = 1.0f, prev_lfsr = 1.0f, hp_n = 0.0f;
+    float gv_cur = 0.0f, gn_cur = 0.0f, dac_lp = 0.0f;
+    // Companded 4-bit volume table (quadratic -> smooth quiet syllables without 1-bit crackling!)
+    auto quant_vol4 = [](float amp, float max_amp) -> float {
+        float norm = amp / (max_amp > 1e-6f ? max_amp : 1e-6f);
+        if (norm <= 0.0f) return 0.0f;
+        int q = (int)std::llround(std::sqrt(norm > 1.0f ? 1.0f : norm) * 15.0f);
+        if (q < 0) q = 0; else if (q > 15) q = 15;
+        float r = (float)q / 15.0f;
+        return (r * r) * max_amp;
+    };
+
     for (int t = 0; t < T; t++) {
         float f_cur = 200.0f * fast_expf(logf0[t]);
         if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
-        // 4-bit hardware volume registers (0..15)
-        int vol_v = (int)std::llround((frame_v_amp[t] / max_v_amp) * 15.0f);
-        if (vol_v < 0) vol_v = 0; else if (vol_v > 15) vol_v = 15;
-        int vol_n = (int)std::llround((frame_n_amp[t] / max_n_amp) * 15.0f);
-        if (vol_n < 0) vol_n = 0; else if (vol_n > 15) vol_n = 15;
-        float gv = ((float)vol_v / 15.0f) * max_v_amp;
-        float gn = ((float)vol_n / 15.0f) * max_n_amp;
+        float f_nxt = 200.0f * fast_expf(logf0[t + 1 < T ? t + 1 : T - 1]);
+        if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
+        float df = (f_nxt - f_cur) / (float)HOP;
+        float f = f_cur;
+
+        float gv_tgt = quant_vol4(frame_v_amp[t], max_v_amp);
+        float gn_tgt = quant_vol4(frame_n_amp[t], max_n_amp);
         double n_step = (double)frame_n_clk[t] / (double)SR;
         const uint8_t* wr = wave_ram.d + t * WT_N;
+        const uint8_t* wr_prev = (t > 0) ? (wave_ram.d + (t - 1) * WT_N) : wr;
 
         for (int j = 0; j < HOP; j++) {
-            // CH3: Zero-order hold 32-sample x 4-bit Wave RAM lookup
-            ph += (double)f_cur / (double)SR;
+            // Smooth 4-bit register envelope slew (eliminates frame-boundary clicks!)
+            gv_cur += 0.04f * (gv_tgt - gv_cur);
+            gn_cur += 0.04f * (gn_tgt - gn_cur);
+
+            // CH3: 32-sample x 4-bit Wave RAM with 16-sample crossfade at frame edge
+            ph += (double)f / (double)SR;
             ph -= std::floor(ph);
             int idx = ((int)(ph * (double)WT_N)) & (WT_N - 1);
-            float ch3 = (((float)wr[idx] - 7.5f) * (1.0f / 7.5f)) * gv;
+            float w_now = ((float)wr[idx] - 7.5f) * (1.0f / 7.5f);
+            if (j < 16) {
+                float w_old = ((float)wr_prev[idx] - 7.5f) * (1.0f / 7.5f);
+                float a = (float)j * (1.0f / 16.0f);
+                w_now = w_old + (w_now - w_old) * a;
+            }
+            float ch3 = w_now * gv_cur;
 
-            // CH4: 15-bit hardware LFSR clocked at divider rate
+            // CH4: 15-bit hardware LFSR + 1-pole coupling HPF (removes muddy DC/low-freq buzz)
             n_acc += n_step;
             while (n_acc >= 1.0) {
                 n_acc -= 1.0;
@@ -1593,7 +1618,14 @@ static void vocode_zero_fft(const float* logf0, const float* zh_all, const float
                 lfsr15 = (uint16_t)((lfsr15 >> 1) | (x << 14));
                 lfsr_out = (lfsr15 & 1u) ? -1.0f : 1.0f;
             }
-            out[t * HOP + j] = ch3 + lfsr_out * gn;
+            hp_n = (lfsr_out - prev_lfsr) * 0.5f + 0.72f * hp_n;
+            prev_lfsr = lfsr_out;
+
+            // Authentic retro DAC RC low-pass output filter (~6.5 kHz) removes harsh staircase aliasing!
+            float mix = ch3 + hp_n * gn_cur;
+            dac_lp += 0.58f * (mix - dac_lp);
+            out[t * HOP + j] = dac_lp;
+            f += df;
         }
     }
     postprocess_level(out, end0, end1, pcm);
