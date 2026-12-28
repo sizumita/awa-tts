@@ -13,5 +13,7 @@ awa-g2p-win.exe
 demo/frames/
 demo/audio/
 demo/lines/
+demo/cmp_lines/
 demo/envelope.bin
+demo/cmp_envelope.bin
 demo/render_demo

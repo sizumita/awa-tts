@@ -2,10 +2,10 @@
 
 **米粒（`kome-tts` 15.8 KB）より小さな「粟粒」サイズの日本語音声合成**
 
-- **音声モデル：わずか `2,016 B (1.97 KB)`** — `chibi-tts` (3.1 MB) から **99.94% 削減**、`kome-min` (15.8 KB) の **約 1/8**
+- **音声モデル：`2,016 B (1.97 KB)`（高音質）＆ `754 B (0.74 KB)`（極小）** — `chibi-tts` (3.1 MB) から **最大 99.98% 削減（約 4,100 分の 1）**
 - **スタンドアローン漢字 G2P モデル：わずか `5,619 B (5.49 KB)`** — 漢字混じり日本語 → 読み＋アクセントを外部辞書なしで変換
-- **全 AI モデル合計：`7,635 B (7.46 KB)`** で漢字混じり日本語から 24 kHz 音声を合成
-- **超軽量ゼロ依存ランタイム** — Freestanding C++20 WebAssembly **41.5 KB**（gzip **18.9 KB**）／ネイティブバイナリ **83.5 KB**、100% オフライン動作
+- **全 AI モデル合計：`6,373 B (6.22 KB)`（754 B 音声時）〜 `7,635 B (7.46 KB)`（2 KB 音声時）**
+- **超軽量ゼロ依存ランタイム** — Freestanding C++20 WebAssembly **50.7 KB**（gzip **21.8 KB**）／ネイティブバイナリ **83.6 KB**、100% オフライン動作
 
 ---
 
@@ -18,6 +18,7 @@
 | `chibi-tts` | 3,100 KB | ベースライン（3.1 MB） |
 | `kome-min` | 15.8 KB | 派生元インスピレーション |
 | **`models/awa-voice-2kb.k2fn`** | **2,016 B (1.97 KB)** | 推奨 2 KB 音声モデル（分離 Enc/Dec・16係数声門位相・`sat15=0`） |
+| **`models/awa-voice-754b.a5v2`** | **754 B (0.74 KB)** | 極小サブ 1 KB 音声モデル（0 B 物理ホルマント事前分布・2 グループ算術符号化・`sat15=0`） |
 | `models/awa-voice-2kb-s1.k2fn` | 2,033 B (1.99 KB) | 共有 ConvNeXt 版 2 KB 音声モデル |
 | **`models/awa-g2p-5kb.ag2u`** | **5,619 B (5.49 KB)** | 最小スタンドアローン漢字 G2P＋アクセント（1,050 字・未知文 90.65%） |
 | `models/awa-g2p.ag2u` | 6,377 B (6.23 KB) | バランス版漢字 G2P＋アクセント（1,200 字・未知文 92.00%） |
@@ -26,9 +27,9 @@
 
 | ランタイム | 音声エンジン | 漢字 G2P エンジン | エンジン合計 | モデル込み合計 |
 |---|---:|---:|---:|---:|
-| **WebAssembly**（生） | 25.1 KB (`25,657 B`) | 16.5 KB (`16,907 B`) | **41.6 KB** | **49.0 KB** |
-| **WebAssembly**（gzip） | 11.2 KB (`11,506 B`) | 7.6 KB (`7,824 B`) | **18.9 KB** | **26.4 KB** |
-| **Native**（macOS arm64） | 50.1 KB (`51,336 B`) | 33.4 KB (`34,168 B`) | **83.5 KB** | **91.0 KB** |
+| **WebAssembly**（生） | 34.2 KB (`35,053 B`) | 16.5 KB (`16,907 B`) | **50.7 KB** | **57.0 KB** (754 B) / **58.2 KB** (2 KB) |
+| **WebAssembly**（gzip） | 14.1 KB (`14,477 B`) | 7.6 KB (`7,824 B`) | **21.8 KB** | **28.0 KB** (754 B) / **29.3 KB** (2 KB) |
+| **Native**（macOS arm64） | 50.2 KB (`51,400 B`) | 33.4 KB (`34,168 B`) | **83.6 KB** | **89.8 KB** (754 B) / **91.0 KB** (2 KB) |
 
 > ブラウザ WASM 実測速度: G2P `0.1–1.1 ms`・TTS `139–212 ms`（**RTF 0.035x**／リアルタイムの約 28 倍速）
 
@@ -70,6 +71,10 @@ make native
 ./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-2kb.k2fn \
   "おはようございます。今日もいい天気ですね。" out.wav
 
+# 2b. 極小 754 B 音声モデルを使う場合（5,619 B G2P + 754 B 音声 = 6.22 KB）
+./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-754b.a5v2 \
+  "おはようございます。今日もいい天気ですね。" out_754b.wav
+
 # 3. 漢字入力・macOS 標準 CFStringTokenizer（G2P モデル 0 B）
 ./awa-tts --g2p ./awa-g2p-cf cf models/awa-voice-2kb.k2fn \
   "朝の駅は人が多くて、改札を出るまでに5分もかかった。" out.wav
@@ -109,7 +114,8 @@ make native
 
 ## デモ動画
 
-[demo/awa_tts_demo.mp4](demo/awa_tts_demo.mp4) に、`awa-voice-2kb.k2fn` (2.0 KB) と `awa-g2p-5kb.ag2u` (5.5 KB) だけで全ナレーションを生成した紹介動画（1080p 60fps）を収録しています。
+- [demo/awa_tts_demo.mp4](demo/awa_tts_demo.mp4): `awa-voice-2kb.k2fn` (2.0 KB) + `awa-g2p-5kb.ag2u` (5.5 KB) の紹介動画（1080p 60fps）
+- [demo/awa_tts_compare_2kb_vs_754b.mp4](demo/awa_tts_compare_2kb_vs_754b.mp4): **`2.0 KB (2,016 B)` vs `754 B` の同一セリフ聴き比べ比較動画**（1080p 60fps）
 
 ---
 

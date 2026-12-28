@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>awa-tts — 2 KB Japanese TTS + 5.5 KB Kanji G2P (WASM Live Demo)</title>
-<meta name="description" content="2,016-byte Japanese neural TTS + 5,619-byte standalone Kanji G2P running 100% client-side in WebAssembly.">
+<title>awa-tts — 2 KB / 754 B Japanese TTS + 5.5 KB Kanji G2P (WASM Live Demo)</title>
+<meta name="description" content="2,016-byte & 754-byte Japanese neural TTS + 5,619-byte standalone Kanji G2P running 100% client-side in WebAssembly.">
 <style>
   :root {
     --bg: #2e4031;
@@ -396,7 +396,7 @@
       </svg>
       <div>
         <div class="brand-title">awa-tts</div>
-        <div class="brand-sub">2 KB 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
+        <div class="brand-sub">2 KB / 754 B 音声合成 + 5.5 KB 漢字G2P — 100% ブラウザ内 WASM 推論</div>
       </div>
     </div>
     <div class="top-right">
@@ -415,9 +415,9 @@
 
   <section class="hero-grid">
     <div class="stat-card">
-      <div class="stat-label">音声モデル (K2FN)</div>
+      <div class="stat-label" id="voiceLabel">音声モデル (K2FN)</div>
       <div class="stat-val" id="voiceBytes">2,016 B</div>
-      <div class="stat-sub">1.97 KB — 24 kHz ニューラルTTS</div>
+      <div class="stat-sub" id="voiceSub">1.97 KB — 24 kHz ニューラルTTS</div>
     </div>
     <div class="stat-card">
       <div class="stat-label">漢字 G2P モデル (AG2U)</div>
@@ -426,7 +426,7 @@
     </div>
     <div class="stat-card">
       <div class="stat-label">ブラウザ総ダウンロード</div>
-      <div class="stat-val" id="totalBytes">49.0 KB</div>
+      <div class="stat-val" id="totalBytes">58.2 KB</div>
       <div class="stat-sub">WASM 2エンジン + AIモデル合計</div>
     </div>
   </section>
@@ -444,11 +444,16 @@
 
     <div class="controls-row">
       <div class="mode-group">
-        <span class="mode-label">漢字 G2P:</span>
+        <span class="mode-label">音声:</span>
+        <select id="voiceMode">
+          <option value="2kb" selected>awa-voice-2kb.k2fn (2.0 KB / 高音質)</option>
+          <option value="754b">awa-voice-754b.a5v2 (754 B / 極小)</option>
+        </select>
+        <span class="mode-label">漢字G2P:</span>
         <select id="g2pMode">
-          <option value="5kb" selected>awa-g2p-5kb.ag2u (5.5 KB / 1,050漢字)</option>
-          <option value="6kb">awa-g2p.ag2u (6.2 KB / 1,200漢字)</option>
-          <option value="off">OFF (ひらがな・カタカナ直接入力 / 0 B)</option>
+          <option value="5kb" selected>awa-g2p-5kb.ag2u (5.5 KB)</option>
+          <option value="6kb">awa-g2p.ag2u (6.2 KB)</option>
+          <option value="off">OFF (かな直接 / 0 B)</option>
         </select>
       </div>
       <div class="btn-group">
@@ -468,14 +473,14 @@
     <div class="viz-wrap">
       <canvas id="wave" width="800" height="116"></canvas>
       <div class="metrics">
-        <span>話しているのは <strong>awa-voice-2kb.k2fn (2.0 KB)</strong></span>
+        <span>話しているのは <strong id="speakingModel">awa-voice-2kb.k2fn (2.0 KB)</strong></span>
         <span id="perfText">待機中 — Ctrl/⌘ + Enter で即再生</span>
       </div>
     </div>
   </main>
 
   <section class="card compare-card">
-    <h2>モデルサイズ比較（chibi-tts 3.1 MB → awa-tts 2.0 KB = 99.94% 削減）</h2>
+    <h2>モデルサイズ比較（chibi-tts 3.1 MB → awa-tts 2.0 KB / 754 B = 最大 99.98% 削減）</h2>
     <div class="bar-row">
       <span class="bar-name">chibi-tts</span>
       <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
@@ -487,14 +492,19 @@
       <span class="bar-size">15.8 KB</span>
     </div>
     <div class="bar-row highlight">
-      <span class="bar-name">awa-tts (音声)</span>
-      <div class="bar-track"><div class="bar-fill awa" style="width: 2.2%"></div></div>
-      <span class="bar-size">2.0 KB</span>
+      <span class="bar-name">awa-tts (2.0 KB)</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 2.8%"></div></div>
+      <span class="bar-size">2,016 B</span>
     </div>
     <div class="bar-row highlight">
-      <span class="bar-name">awa-tts + G2P</span>
-      <div class="bar-track"><div class="bar-fill awa" style="width: 7.4%"></div></div>
-      <span class="bar-size">7.5 KB</span>
+      <span class="bar-name">awa-tts (754 B)</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 1.2%"></div></div>
+      <span class="bar-size">754 B</span>
+    </div>
+    <div class="bar-row">
+      <span class="bar-name">754 B + 5.5 KB G2P</span>
+      <div class="bar-track"><div class="bar-fill awa" style="width: 6.4%"></div></div>
+      <span class="bar-size">6.2 KB</span>
     </div>
   </section>
 
@@ -532,6 +542,7 @@
   let analyser = null;
   let rafId = 0;
   let lastPcm = null;
+  let loadedVoiceKey = null;
   let loadedG2pKey = null;
   let sizes = { ttsWasm: 0, g2pWasm: 0, voiceModel: 0, g2pModel: 0 };
 
@@ -542,6 +553,7 @@
   const stopBtn = $('stopBtn');
   const dlBtn = $('dlBtn');
   const inputText = $('inputText');
+  const voiceMode = $('voiceMode');
   const g2pMode = $('g2pMode');
   const readingOut = $('readingOut');
   const perfText = $('perfText');
@@ -554,7 +566,15 @@
   }
 
   function updateByteCards() {
+    const is754 = voiceMode.value === '754b';
+    $('voiceLabel').textContent = is754 ? '音声モデル (A5V2)' : '音声モデル (K2FN)';
     $('voiceBytes').textContent = sizes.voiceModel.toLocaleString() + ' B';
+    $('voiceSub').textContent = is754
+      ? '0.74 KB — 極小 24 kHz ニューラルTTS'
+      : '1.97 KB — 24 kHz ニューラルTTS';
+    $('speakingModel').textContent = is754
+      ? `awa-voice-754b.a5v2 (${sizes.voiceModel.toLocaleString()} B)`
+      : `awa-voice-2kb.k2fn (${(sizes.voiceModel / 1024).toFixed(2)} KB)`;
     const g2pSz = g2pMode.value === 'off' ? 0 : sizes.g2pModel;
     $('g2pBytes').textContent = g2pSz ? (g2pSz.toLocaleString() + ' B') : '0 B (OFF)';
     $('g2pSub').textContent = g2pSz
@@ -568,6 +588,19 @@
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${url}`);
     return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async function loadVoiceModel(key) {
+    const url = key === '754b' ? './models/awa-voice-754b.a5v2' : './models/awa-voice-2kb.k2fn';
+    const bytes = await fetchBytes(url);
+    sizes.voiceModel = bytes.length;
+    const tex = ttsMod.exports;
+    tex.wasm_reset_all();
+    const vptr = tex.wasm_alloc(bytes.length);
+    new Uint8Array(tex.memory.buffer, vptr, bytes.length).set(bytes);
+    if (!tex.tts_load(vptr, bytes.length)) throw new Error('Acoustic model load failed');
+    loadedVoiceKey = key;
+    updateByteCards();
   }
 
   async function loadG2pModel(key) {
@@ -591,14 +624,12 @@
   async function init() {
     try {
       setStatus('WASM エンジン & モデルを読み込み中...');
-      const [ttsWasmBytes, g2pWasmBytes, voiceBytes] = await Promise.all([
+      const [ttsWasmBytes, g2pWasmBytes] = await Promise.all([
         fetchBytes('./awa_tts.wasm'),
         fetchBytes('./awa_g2p.wasm'),
-        fetchBytes('./models/awa-voice-2kb.k2fn'),
       ]);
       sizes.ttsWasm = ttsWasmBytes.length;
       sizes.g2pWasm = g2pWasmBytes.length;
-      sizes.voiceModel = voiceBytes.length;
 
       const [ttsInst, g2pInst] = await Promise.all([
         WebAssembly.instantiate(ttsWasmBytes, mathEnv),
@@ -607,15 +638,10 @@
       ttsMod = ttsInst.instance;
       g2pMod = g2pInst.instance;
 
-      // Load 2.0 KB acoustic model
-      const tex = ttsMod.exports;
-      tex.wasm_reset_all();
-      const vptr = tex.wasm_alloc(voiceBytes.length);
-      new Uint8Array(tex.memory.buffer, vptr, voiceBytes.length).set(voiceBytes);
-      if (!tex.tts_load(vptr, voiceBytes.length)) throw new Error('Acoustic model load failed');
-
-      // Load 5.5 KB standalone Kanji G2P model
-      await loadG2pModel(g2pMode.value);
+      await Promise.all([
+        loadVoiceModel(voiceMode.value),
+        loadG2pModel(g2pMode.value),
+      ]);
 
       speakBtn.disabled = false;
       setStatus('準備完了 (オフライン WASM)', 'ready');
@@ -797,6 +823,11 @@
   async function synthesizeAndPlay() {
     const raw = inputText.value.trim();
     if (!raw || !ttsMod) return;
+    if (loadedVoiceKey !== voiceMode.value) {
+      setStatus('音声モデル切替中...');
+      await loadVoiceModel(voiceMode.value);
+      setStatus('準備完了 (オフライン WASM)', 'ready');
+    }
     if (loadedG2pKey !== g2pMode.value) {
       setStatus('G2P モデル切替中...');
       await loadG2pModel(g2pMode.value);
@@ -834,6 +865,16 @@
     a.download = 'awa-tts.wav';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+  voiceMode.addEventListener('change', async () => {
+    if (!ttsMod) return;
+    try {
+      setStatus('音声モデル切替中...');
+      await loadVoiceModel(voiceMode.value);
+      setStatus('準備完了 (オフライン WASM)', 'ready');
+    } catch (e) {
+      setStatus('音声モデル切替エラー: ' + e.message, 'err');
+    }
   });
   g2pMode.addEventListener('change', async () => {
     if (!g2pMod) return;

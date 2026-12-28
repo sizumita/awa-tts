@@ -577,24 +577,254 @@ static void compute_prosody_v2(const int* ids, const int* pit, int L, float* fea
     }
 }
 
-// ---------------- Model Architecture & Loader (K2FN & K2V2) ----------------
+// ---------------- 0-Byte Analytic Japanese Physical Spectral Prior (for A5V2 <= 768 B models) ----------------
+static void build_analytic_spectral_prior(int ch, int cn, Vec<float>& prior_h, Vec<float>& prior_n) {
+    double mel_max = std::log1p(12000.0 / 700.0);
+    auto hz_to_mn = [&](double hz) { return std::log1p(hz / 700.0) / mel_max; };
+    auto bump = [&](double hz, double c_hz, double bw, double amp) {
+        double d = (hz_to_mn(hz) - hz_to_mn(c_hz)) / bw;
+        return amp * std::exp(-0.5 * d * d);
+    };
+    auto solve_pinv = [&](int K, int M, const double* B, double* Bpinv) {
+        // B is K x M; Bpinv = (B @ B^T)^-1 @ B (K x M) via Gauss-Jordan (exact match to np.linalg.pinv(B.T))
+        double A[32][64];
+        for (int i = 0; i < K; i++) {
+            for (int j = 0; j < K; j++) {
+                double s = 0; for (int m = 0; m < M; m++) s += B[i * M + m] * B[j * M + m];
+                A[i][j] = s;
+                A[i][K + j] = (i == j) ? 1.0 : 0.0;
+            }
+        }
+        for (int i = 0; i < K; i++) {
+            double piv = A[i][i];
+            for (int j = 0; j < 2 * K; j++) A[i][j] /= piv;
+            for (int r = 0; r < K; r++) if (r != i) {
+                double f = A[r][i];
+                for (int j = 0; j < 2 * K; j++) A[r][j] -= f * A[i][j];
+            }
+        }
+        for (int i = 0; i < K; i++)
+            for (int m = 0; m < M; m++) {
+                double s = 0; for (int j = 0; j < K; j++) s += A[i][K + j] * B[j * M + m];
+                Bpinv[i * M + m] = s;
+            }
+    };
+
+    double hz_h[64], mh_n[64], hz_n[32], mn_n[32];
+    double Bh[32 * 64], Bh_pinv[32 * 64], Bn[16 * 32], Bn_pinv[16 * 32];
+    for (int m = 0; m < 64; m++) {
+        double mel = mel_max * m / 63.0;
+        hz_h[m] = 700.0 * std::expm1(mel); mh_n[m] = (double)m / 63.0;
+        double th = mh_n[m] * PI;
+        for (int k = 0; k < ch; k++) Bh[k * 64 + m] = std::cos((double)k * th);
+    }
+    for (int m = 0; m < 32; m++) {
+        double mel = mel_max * m / 31.0;
+        hz_n[m] = 700.0 * std::expm1(mel); mn_n[m] = (double)m / 31.0;
+        double th = mn_n[m] * PI;
+        for (int k = 0; k < cn; k++) Bn[k * 32 + m] = std::cos((double)k * th);
+    }
+    solve_pinv(ch, 64, Bh, Bh_pinv);
+    solve_pinv(cn, 32, Bn, Bn_pinv);
+
+    static double sh[VOCAB][64], sn[VOCAB][32];
+    std::memset(sh, 0, sizeof(sh)); std::memset(sn, 0, sizeof(sn));
+    static const int SIL_IDS[] = {0,1,2,3,4,5,6,7,36};
+    for (int id : SIL_IDS) { for (int m = 0; m < 64; m++) sh[id][m] = -5.5; for (int m = 0; m < 32; m++) sn[id][m] = -4.5; }
+    static const double VF[5][3] = {{820,1400,2850},{320,2550,3300},{370,1450,2650},{540,2150,2950},{520,980,2750}};
+    for (int v = 0; v < 5; v++) {
+        int vid = 8 + v;
+        for (int m = 0; m < 64; m++) {
+            sh[vid][m] = 1.6 - 3.6 * mh_n[m] + bump(hz_h[m], VF[v][0], 0.065, 2.2) + bump(hz_h[m], VF[v][1], 0.075, 1.7) + bump(hz_h[m], VF[v][2], 0.08, 0.9);
+            sh[vid + 5][m] = -4.0;
+        }
+        for (int m = 0; m < 32; m++) {
+            sn[vid][m] = -1.8 + 0.8 * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12, 0.7);
+            sn[vid + 5][m] = -1.2 + 1.2 * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12, 1.4) + bump(hz_n[m], VF[v][2], 0.12, 1.0);
+        }
+    }
+    static const int NAS[] = {24,28,35,45,46};
+    for (int id : NAS) {
+        for (int m = 0; m < 64; m++) sh[id][m] = 1.0 - 4.8 * mh_n[m] + bump(hz_h[m], 300, 0.08, 2.2) + bump(hz_h[m], 1200, 0.10, 0.8);
+        for (int m = 0; m < 32; m++) sn[id][m] = -2.8 - 0.5 * mn_n[m];
+    }
+    static const int LIQ[] = {29,30,31,47};
+    for (int id : LIQ) {
+        for (int m = 0; m < 64; m++) sh[id][m] = 0.8 - 3.8 * mh_n[m] + bump(hz_h[m], 420, 0.09, 1.5) + bump(hz_h[m], 1650, 0.11, 1.1);
+        for (int m = 0; m < 32; m++) sn[id][m] = -2.2 + 0.3 * mn_n[m];
+    }
+    static const int VST[] = {19,21,23,26,33,34,41,43,50,52};
+    for (int id : VST) {
+        double ff = (id == 21) ? 5200.0 : ((id == 33) ? 3600.0 : 2200.0);
+        for (int m = 0; m < 64; m++) sh[id][m] = -0.8 - 4.2 * mh_n[m] + bump(hz_h[m], 280, 0.09, 1.6);
+        for (int m = 0; m < 32; m++) sn[id][m] = -1.6 + bump(hz_n[m], ff, 0.14, 1.8);
+    }
+    static const int UST[] = {18,22,27,40,44,49,51};
+    for (int id : UST) {
+        double bf = (id==18||id==40||id==51) ? 2600.0 : ((id==22||id==49) ? 4200.0 : 1500.0);
+        for (int m = 0; m < 64; m++) sh[id][m] = -4.2;
+        for (int m = 0; m < 32; m++) sn[id][m] = -1.4 + bump(hz_n[m], bf, 0.16, 1.8);
+    }
+    struct FC { int id; double cf; };
+    static const FC FRICS[] = {{20,6800},{39,6200},{37,3800},{38,4000},{25,2200},{42,3200},{32,2600},{48,3000}};
+    for (const auto& fc : FRICS) {
+        for (int m = 0; m < 64; m++) sh[fc.id][m] = -4.6;
+        for (int m = 0; m < 32; m++) sn[fc.id][m] = -1.0 + 1.0 * mn_n[m] + bump(hz_n[m], fc.cf, 0.15, 2.8);
+    }
+
+    prior_h.resize(VOCAB * ch); prior_n.resize(VOCAB * cn);
+    for (int k = 0; k < ch; k++) {
+        double mean = 0;
+        for (int id = 0; id < VOCAB; id++) {
+            double acc = 0; for (int m = 0; m < 64; m++) acc += sh[id][m] * Bh_pinv[k * 64 + m];
+            prior_h[id * ch + k] = (float)acc; mean += acc;
+        }
+        mean /= VOCAB;
+        for (int id = 0; id < VOCAB; id++) prior_h[id * ch + k] -= (float)mean;
+    }
+    for (int k = 0; k < cn; k++) {
+        double mean = 0;
+        for (int id = 0; id < VOCAB; id++) {
+            double acc = 0; for (int m = 0; m < 32; m++) acc += sn[id][m] * Bn_pinv[k * 32 + m];
+            prior_n[id * cn + k] = (float)acc; mean += acc;
+        }
+        mean /= VOCAB;
+        for (int id = 0; id < VOCAB; id++) prior_n[id * cn + k] -= (float)mean;
+    }
+}
+
+// ---------------- Model Architecture & Loader (K2FN, K2V2 & A5V2 <= 768 B!) ----------------
 struct ArchCfg { bool sep; int D, eh, dh, el, dl, ek, dk, gb_r, ch, cn, n_phase; };
 
 struct Model {
     ArchCfg c;
-    float durb[2], f0_bias, f0_tau[2];
+    bool has_prior = false;
+    float durb[2], f0_bias, f0_tau[2], alpha_prior[2];
     float mcep_mean[40], glottal_phase[16], f0_lin[N_PROS * 3], dur_lin[N_PROS * 2];
     float base_dur[N_BASE];
     Vec<float> in_proj, dw, w1, w2, edw, ew1, ew2, ddw, dw1, dw2, gb_u, gb_v, pos, out_v, out_n, dur_w, f0_h, f0_d;
+    Vec<float> prior_h, prior_n;
 
     bool load_mem(const uint8_t* raw, int sz) {
         if (!raw || sz < 32) return false;
         const uint8_t* data = raw;
+        has_prior = false; alpha_prior[0] = alpha_prior[1] = 0.0f;
 
         bool is_fn = (std::memcmp(data, "K2FN", 4) == 0);
         bool is_v2 = (std::memcmp(data, "K2V2", 4) == 0);
-        if (!is_fn && !is_v2) return false;
+        bool is_a5 = (std::memcmp(data, "A5V2", 4) == 0);
+        if (!is_fn && !is_v2 && !is_a5) return false;
         int aid = data[4];
+        if (aid < 0 || aid >= 3) return false;
+
+        if (is_a5) {
+            static const ArchCfg A5_CFG[3] = {
+                {false, 12, 20, 20, 4, 8, 7, 7, 3, 18, 10, 12}, // B1_512b_opt_d12 (507 B)
+                {false, 14, 24, 24, 4, 8, 7, 7, 4, 20, 10, 12}, // B2_640b_opt_d14 (638 B)
+                {false, 16, 28, 28, 4, 8, 7, 7, 4, 20, 12, 12}, // B3_768b_opt_d16 (754 B)
+            };
+            c = A5_CFG[aid];
+            int at = 5;
+            durb[0] = f16_to_f32(rd_u16(data, at));
+            durb[1] = f16_to_f32(rd_u16(data, at));
+            f0_bias = f16_to_f32(rd_u16(data, at));
+            float mcep_dc[2] = { f16_to_f32(rd_u16(data, at)), f16_to_f32(rd_u16(data, at)) };
+            f0_tau[0] = (float)(int8_t)data[at++] * (4.0f / 127.0f);
+            f0_tau[1] = (float)(int8_t)data[at++] * (4.0f / 127.0f);
+            alpha_prior[0] = (float)(int8_t)data[at++] * (1.5f / 127.0f);
+            alpha_prior[1] = (float)(int8_t)data[at++] * (1.5f / 127.0f);
+            if (alpha_prior[0] < -1.5f) alpha_prior[0] = -1.5f; else if (alpha_prior[0] > 1.5f) alpha_prior[0] = 1.5f;
+            if (alpha_prior[1] < -1.5f) alpha_prior[1] = -1.5f; else if (alpha_prior[1] > 1.5f) alpha_prior[1] = 1.5f;
+            float psc = f16_to_f32(rd_u16(data, at));
+            for (int i = 0; i < 12; i += 2) {
+                uint8_t b = data[at++];
+                glottal_phase[i]     = (float)((int)(b & 0x0F) - 8) * psc;
+                glottal_phase[i + 1] = (float)((int)((b >> 4) & 0x0F) - 8) * psc;
+            }
+
+            int D = c.D, H = c.dh, nl = c.el + c.dl, pr_r = 4;
+            Vec<float> mcep_ac, art_proj, pros_u, pros_v;
+            mcep_ac.resize(c.ch + c.cn);
+            dw.resize(D * c.dk); w1.resize(D * H); w2.resize(H * D);
+            gb_u.resize(nl * 2 * c.gb_r); gb_v.resize(c.gb_r * D); pos.resize(4 * D);
+            dur_w.resize(D * 2); f0_h.resize(D * 3); f0_d.resize(D);
+            art_proj.resize(N_ART * D); pros_u.resize(N_PROS * pr_r); pros_v.resize(pr_r * D);
+            out_v.resize(D * c.ch); out_n.resize(D * c.cn);
+
+            struct TDescA5 { float* dst; int d0, d1, d2, grp, dim; };
+            Vec<TDescA5> ts;
+            // Group 0 (dense heads)
+            ts.push({mcep_ac.d, c.ch + c.cn, 1, 1, 0, -1});
+            ts.push({base_dur, N_BASE, 1, 1, 0, -1});
+            ts.push({f0_lin, N_PROS, 3, 1, 0, -1});
+            ts.push({dur_lin, N_PROS, 2, 1, 0, -1});
+            ts.push({dw.d, D, 1, c.dk, 0, -1});
+            ts.push({gb_u.d, nl * 2, c.gb_r, 1, 0, -1});
+            ts.push({gb_v.d, c.gb_r, D, 1, 0, -1});
+            ts.push({pos.d, 4, D, 1, 0, -1});
+            ts.push({dur_w.d, D, 2, 1, 0, -1});
+            ts.push({f0_h.d, D, 3, 1, 0, -1});
+            ts.push({f0_d.d, D, 1, 1, 0, -1});
+            // Group 1 (sparse matrices)
+            ts.push({art_proj.d, N_ART, D, 1, 1, -1});
+            ts.push({pros_u.d, N_PROS, pr_r, 1, 1, -1});
+            ts.push({pros_v.d, pr_r, D, 1, 1, -1});
+            ts.push({w1.d, D, H, 1, 1, -1});
+            ts.push({w2.d, H, D, 1, 1, -1});
+            ts.push({out_v.d, D, c.ch, 1, 1, 0});
+            ts.push({out_n.d, D, c.cn, 1, 1, -1});
+
+            Vec<int> sc_off;
+            Vec<float> scales;
+            int n_syms[2] = {0, 0};
+            for (int t = 0; t < ts.n; t++) {
+                sc_off.push(scales.n);
+                int nsc = (ts[t].dim < 0) ? 1 : (ts[t].d1 * ts[t].d2);
+                for (int k = 0; k < nsc; k++) scales.push(std::exp((float)(int8_t)data[at++] * LOG_STEP_B));
+                n_syms[ts[t].grp] += ts[t].d0 * ts[t].d1 * ts[t].d2;
+            }
+            uint8_t p0_0 = data[at++], b_0 = data[at++], p0_1 = data[at++], b_1 = data[at++];
+            int len0 = (int)rd_u16(data, at);
+            int64_t cdf0[N_SYM + 1], cdf1[N_SYM + 1];
+            build_cdf(p0_0, b_0, cdf0); build_cdf(p0_1, b_1, cdf1);
+            Vec<int16_t> syms0, syms1;
+            syms0.resize(n_syms[0]); syms1.resize(n_syms[1]);
+            range_decode(data + at, len0, n_syms[0], cdf0, syms0.d);
+            range_decode(data + at + len0, sz - at - len0, n_syms[1], cdf1, syms1.d);
+
+            int sp[2] = {0, 0};
+            for (int t = 0; t < ts.n; t++) {
+                const TDescA5& td = ts[t];
+                const float* sc = scales.d + sc_off[t];
+                const int16_t* sy = (td.grp == 0) ? syms0.d : syms1.d;
+                int cnt = td.d0 * td.d1 * td.d2;
+                for (int idx = 0; idx < cnt; idx++) {
+                    float s = (td.dim < 0) ? sc[0] : sc[idx % (td.d1 * td.d2)];
+                    td.dst[idx] = (float)sy[sp[td.grp]++] * s;
+                }
+            }
+            // Fold [art_proj; pros_u @ pros_v] into in_proj (zero runtime branch!)
+            in_proj.resize((N_ART + N_PROS) * D);
+            std::memcpy(in_proj.d, art_proj.d, (size_t)(N_ART * D) * sizeof(float));
+            for (int i = 0; i < N_PROS; i++)
+                for (int d = 0; d < D; d++) {
+                    float s = 0; for (int r = 0; r < pr_r; r++) s += pros_u[i * pr_r + r] * pros_v[r * D + d];
+                    in_proj[(N_ART + i) * D + d] = s;
+                }
+            // Fold mcep_ac * scale_mu + mcep_dc into mcep_mean
+            for (int k = 0; k < c.ch; k++) {
+                float sc = (k == 0) ? 3.0f : (1.5f / (1.0f + 0.25f * (float)k));
+                mcep_mean[k] = mcep_ac[k] * sc + (k == 0 ? mcep_dc[0] : 0.0f);
+            }
+            for (int k = 0; k < c.cn; k++) {
+                float sc = (k == 0) ? 2.5f : (1.2f / (1.0f + 0.28f * (float)k));
+                mcep_mean[c.ch + k] = mcep_ac[c.ch + k] * sc + (k == 0 ? mcep_dc[1] : 0.0f);
+            }
+            build_analytic_spectral_prior(c.ch, c.cn, prior_h, prior_n);
+            has_prior = true;
+            return true;
+        }
+
         static const ArchCfg FN_CFG[3] = {
             {false, 24, 52, 52, 4, 8, 7, 7, 6, 24, 12, 16}, // S1_20kb_dense_d24
             {true,  22, 28, 48, 4, 8, 5, 7, 6, 24, 12, 16}, // S2_20kb_sep_d22
@@ -605,7 +835,6 @@ struct Model {
             {false, 26, 60, 60, 4, 8, 7, 7, 7, 24, 12, 8},  // M2_20kb_shared_d26
             {true,  22, 28, 48, 4, 8, 5, 7, 6, 24, 12, 8},  // M3_20kb_sep_d22
         };
-        if (aid < 0 || aid >= 3) return false;
         c = is_fn ? FN_CFG[aid] : V2_CFG[aid];
 
         int at = 5;
@@ -1076,15 +1305,16 @@ static bool synthesize_pcm(const Model& M, const char* text, Vec<float>& pcm) {
     float zh[32], zn[16];
     for (int t = 0; t < T; t++) {
         const float* hdt = hd.d + t * D;
+        int fid = ids[ix[t]];
         for (int k = 0; k < ch; k++) {
             float s = 0; for (int d = 0; d < D; d++) s += hdt[d] * M.out_v[d * ch + k];
             float sc = (k == 0) ? 3.0f : (1.5f / (1.0f + 0.25f * (float)k));
-            zh[k] = s * sc + M.mcep_mean[k];
+            zh[k] = s * sc + M.mcep_mean[k] + (M.has_prior ? M.alpha_prior[0] * M.prior_h[fid * ch + k] : 0.0f);
         }
         for (int k = 0; k < cn; k++) {
             float s = 0; for (int d = 0; d < D; d++) s += hdt[d] * M.out_n[d * cn + k];
             float sc = (k == 0) ? 2.5f : (1.2f / (1.0f + 0.28f * (float)k));
-            zn[k] = s * sc + M.mcep_mean[ch + k];
+            zn[k] = s * sc + M.mcep_mean[ch + k] + (M.has_prior ? M.alpha_prior[1] * M.prior_n[fid * cn + k] : 0.0f);
         }
         double* sh = spec_h.d + (size_t)t * N_BINS_H;
         for (int b = 0; b < N_BINS_H; b++) {
