@@ -2,11 +2,11 @@
 
 **米粒（`kome-tts` 15.8 KB）より小さな「粟粒」サイズの日本語音声合成**
 
-- **音声モデル：`2,016 B (1.97 KB)`（高音質）・`754 B (0.74 KB)`（極小）・`500 B (0.49 KB)`（極限実験）** — `chibi-tts` (3.1 MB) から **最大 99.984% 削減（約 6,200 分の 1）**
+- **音声モデル：`2,016 B (1.97 KB)`（高音質）・`754 B (0.74 KB)`（極小）・`500 B (0.49 KB)`（極限）・`252 B (0.25 KB)`（超極限実験）** — `chibi-tts` (3.1 MB) から **最大 99.992% 削減（約 12,600 分の 1）**
 - **スタンドアローン漢字 G2P モデル：わずか `5,619 B (5.49 KB)`** — 漢字混じり日本語 → 読み＋アクセントを外部辞書なしで変換
-- **全 AI モデル合計：`6,119 B (5.98 KB)`（500 B 音声時）／`6,373 B (6.22 KB)`（754 B 音声時）／`7,635 B (7.46 KB)`（2 KB 音声時）**
-- **超軽量ゼロ依存ランタイム** — Freestanding C++20 WebAssembly **62.4 KB**（gzip **25.3 KB**）／ネイティブバイナリ **~100 KB**、100% オフライン・**ブラウザでリアルタイム 150〜200 倍速**
-- **ビルド時ボコーダ音質スケーリング** — 同じ `2 KB` / `754 B` / `500 B` モデルのまま、**Tier 3（24 kHz Real-FFT 最高音質）**・**Tier 2（ゼロ FFT MCU 向け）**・**Tier 1（ゼロ FFT レトロ APU 直結）** をビルド時フラグで切替可能
+- **全 AI モデル合計：`5,871 B (5.73 KB)`（252 B 音声時）／`6,119 B (5.98 KB)`（500 B 音声時）／`6,373 B (6.22 KB)`（754 B 音声時）／`7,635 B (7.46 KB)`（2 KB 音声時）**
+- **超軽量ゼロ依存ランタイム & マルチ ISA アセンブリ** — JS import ゼロ・SIMD128 WebAssembly **54.3 KB（252 B 専用版 38.4 KB / gzip 16.5 KB）**／組み込み MCU 向け 252 B エンジン **Flash `.text` 27.3 KB・静的 BSS 0 B**（ARM64 NEON / Cortex-M4F・M7・M33 Thumb-2 / RISC-V RV32IMFC・RV64GC / Xtensa ESP32・ESP32-S3 / x86-64 SSE2 の 5 ISA アセンブリ対応）、**ネイティブ 430〜3,620 倍速・ブラウザ 250〜295 倍速**
+- **ビルド時ボコーダ音質スケーリング** — 同じ `2 KB` / `754 B` / `500 B` / `252 B` モデルのまま、**Tier 3（24 kHz Real-FFT 最高音質）**・**Tier 2（ゼロ FFT MCU 向け）**・**Tier 1（ゼロ FFT レトロ APU 直結）** をビルド時フラグで切替可能
 
 ---
 
@@ -20,33 +20,52 @@
 | `kome-min` | 15.8 KB | 派生元インスピレーション |
 | **`models/awa-voice-2kb.k2fn`** | **2,016 B (1.97 KB)** | 推奨 2 KB 音声モデル（分離 Enc/Dec・16係数声門位相・`sat15=0`） |
 | **`models/awa-voice-754b.a5v2`** | **754 B (0.74 KB)** | 極小サブ 1 KB 音声モデル（0 B 物理ホルマント事前分布・2 グループ算術符号化・`sat15=0`） |
-| **`models/awa-voice-500b.a5hf`** | **500 B (0.49 KB)** | 極限実験 500 B 音声モデル（Tied-Sign Hopfield FFN・0 B 調音結合事前分布・4-bit 差分スケール・`sat15=0`） |
+| **`models/awa-voice-500b.a5hf`** | **500 B (0.49 KB)** | 極限 500 B 音声モデル（Tied-Sign Hopfield FFN・0 B 調音結合事前分布・4-bit 差分スケール・`sat15=0`） |
+| **`models/awa-voice-252b.a26`** | **252 B (0.25 KB)** | 超極限実験 252 B 音声モデル（4 B 話者物理 VTLN・0 B 固定符号 Hopfield & Bi-EMA・Markov 2-Context CABAC・`sat15=0`） |
 | `models/awa-voice-2kb-s1.k2fn` | 2,033 B (1.99 KB) | 共有 ConvNeXt 版 2 KB 音声モデル |
 | **`models/awa-g2p-5kb.ag2u`** | **5,619 B (5.49 KB)** | 最小スタンドアローン漢字 G2P＋アクセント（1,050 字・未知文 90.65%） |
 | `models/awa-g2p.ag2u` | 6,377 B (6.23 KB) | バランス版漢字 G2P＋アクセント（1,200 字・未知文 92.00%） |
 
-### 推論エンジン
+### 推論エンジン（超最適化・マルチ ISA アセンブリ対応）
 
 | ランタイム | 音声エンジン | 漢字 G2P エンジン | エンジン合計 | モデル込み合計 |
 |---|---:|---:|---:|---:|
-| **WebAssembly**（生） | 45.9 KB (`47,032 B`) | 16.5 KB (`16,907 B`) | **62.4 KB** | **68.4 KB** (500 B) / **68.7 KB** (754 B) / **69.9 KB** (2 KB) |
-| **WebAssembly**（gzip） | 17.7 KB (`18,120 B`) | 7.6 KB (`7,829 B`) | **25.3 KB** | **31.3 KB** (500 B) / **31.6 KB** (754 B) / **32.8 KB** (2 KB) |
-| **Native Tier 3 (HQ)** | 66.4 KB (`67,944 B`) | 33.4 KB (`34,168 B`) | **99.7 KB** | **106 KB** |
-| **Native Tier 2/1 (Zero-FFT)** | 66.2 KB (`67,784 B`) | 33.4 KB (`34,168 B`) | **99.6 KB** | **106 KB** |
+| **WebAssembly 全モデル版**（生 / SIMD128・0 JS import） | 54.3 KB (`55,553 B`) | 16.5 KB (`16,876 B`) | **70.7 KB** | **76.5 KB** (252 B) / **78.2 KB** (2 KB) |
+| **WebAssembly 252 B 専用版** (`awa_tts_252b.wasm` 生 / gzip) | **38.4 KB (`39,369 B`)** / **16.5 KB gzip** | 16.5 KB / 7.6 KB gzip | **54.9 KB** / **24.1 KB gzip** | **60.7 KB** / **29.8 KB gzip** |
+| **Native ARM64 (`awa-tts` 全モデル / `awa-tts-252b` 専用)** | `.text` **42.3 KB** / **31.0 KB** | 33.4 KB (`34,168 B`) | — | 67 KB Mach-O + 34 KB G2P |
+| **組み込み Cortex-M4F/M7/M33 (252 B Tier 2 MCU + Thumb-2 ASM)** | Flash `.text` **27.3 KB**・静的 BSS **0 B** | — | **27.3 KB Flash** | **27.5 KB Flash** (モデル 252 B 込み) |
+| **組み込み ESP32-P4 / RV32IMFC (252 B Tier 2 MCU + RISC-V ASM)** | Flash `.text` **30.4 KB**・静的 BSS **0 B** | — | **30.4 KB Flash** | **30.6 KB Flash** (モデル 252 B 込み) |
+| **組み込み ESP32-C3/C6 / RV32IMC (252 B Tier 2, FPU なし純 f32)** | Flash `.text` **32.8 KB**・静的 BSS **0 B** | — | **32.8 KB Flash** | **33.0 KB Flash** (モデル 252 B 込み) |
 
-> ブラウザ WASM 実測速度: G2P `0.1–0.2 ms`・TTS `15–18 ms`（**RTF 0.005–0.006x**／リアルタイムの約 **175〜210 倍速**）
+> **実測推論速度（Apple Silicon / ARM64 NEON ASM + ブラウザ WASM SIMD128）**:
+> - **ネイティブ純推論 (Tier 3 HQ, 7.4–8.0 秒発話)**: `2 KB` **17.1 ms（430 倍速）**・`754 B` **14.9 ms（497 倍速）**・`500 B` **14.2 ms（564 倍速）**・`252 B` **12.8 ms（612 倍速）**
+> - **ネイティブ純推論 (252 B 組み込みモード)**: Tier 2 Zero-FFT MCU **4.06 ms（1,930 倍速）**・Tier 1 Zero-FFT APU **2.16 ms（3,620 倍速）**
+> - **ブラウザ WASM (SIMD128・0 JS import)**: `252 B` **11–13 ms（RTF 0.004x／リアルタイム 250〜295 倍速）**・`2 KB` **23 ms（RTF 0.008x／137 倍速）**
 
-### ビルド時ボコーダ音質スケーリング（Engine 1: `awa-tts`）
+### ビルド時ボコーダ音質スケーリング & 252 B 専用／組み込みターゲット（Engine 1）
 
-モデルファイル（`2 KB` / `754 B`）は 1 バイトも変更せず、コンパイル時フラグ `-DAWA_VOCODER_TIER=1|2|3` で FFT あり／ゼロ FFT・APU 直結を切り替えられます：
+モデルファイル（`2 KB` / `754 B` / `500 B` / `252 B`）は 1 バイトも変更せず、`-DAWA_VOCODER_TIER=1|2|3`・`-DAWA_ONLY_A26`・`-DAWA_EMBEDDED` で用途別に最適化できます：
 
-| ターゲット | フラグ | ボコーダ方式 | 3 秒音声の合成時間 (754 B) | 用途 |
+| ターゲット | フラグ | ボコーダ方式 | 7.8 秒音声の純推論 (252 B) | 用途 |
 |---|---|---|---|---|
-| `make awa-tts` | `-DAWA_VOCODER_TIER=3` | 24 kHz 最小位相 Real-FFT STFT-OLA（ヒルベルト線形補間＋ノイズキャッシュ） | **8.1 ms**（414 倍速） | PC / ブラウザ最高音質 |
-| `make awa-tts-mcu` | `-DAWA_VOCODER_TIER=2` | **ゼロ FFT** 64-sample 16-bit 補間ウェーブテーブル＋2 帯域 Biquad LFSR | **3.6 ms**（928 倍速） | マイコン / IoT / 超高速 CPU |
-| `make awa-tts-apu` | `-DAWA_VOCODER_TIER=1` | **ゼロ FFT** 32-sample × 4-bit Wave RAM＋15-bit LFSR（APU 直結） | **2.7 ms**（1,257 倍速） | ゲームボーイ / レトロ APU 互換 |
+| `make awa-tts` / `awa-tts-252b` | `-DAWA_VOCODER_TIER=3` (`-DAWA_ONLY_A26`) | 24 kHz 最小位相 Real-FFT STFT-OLA（75% Hann 厳密正規化・CLT-4 ノイズ・4-wide SIMD/ASM） | **12.8 ms**（612 倍速） | PC / SBC / ブラウザ最高音質 |
+| `make awa-tts-mcu` / `awa-tts-252b-mcu` | `-DAWA_VOCODER_TIER=2` (`-DAWA_ONLY_A26`) | **ゼロ FFT** 64-sample 補間ウェーブテーブル（ASM 発振器）＋2 帯域 Biquad LFSR | **4.06 ms**（1,930 倍速） | ESP32 / STM32 / RP2350 マイコン |
+| `make awa-tts-apu` | `-DAWA_VOCODER_TIER=1` | **ゼロ FFT** 32-sample × 4-bit Wave RAM＋15-bit LFSR（APU 直結） | **2.16 ms**（3,620 倍速） | ゲームボーイ / レトロ APU 互換 |
 
-WASM 版も `make wasm VOCODER_TIER=2`（`33.8 KB` / gzip `13.9 KB`）のようにビルド時指定できます。
+#### 組み込み・マルチ ISA アセンブリ対応（[src/awa_embedded.h](src/awa_embedded.h)）
+
+制御ロジック（UTF-8・韻律・CABAC 復号）は `-Oz` 純 `float32` C++（`double` / `libm` / `libc++` / `stdio` 一切なし）で最小 Flash 化し、計算の 95% 以上を占めるホットカーネル（`D=12` レジスタ常駐スタック・RMSNorm・ウェーブテーブル発振器・FFT バタフライ・複素乗算・OLA）だけを 5 種類の CPU ISA 向け手書きアセンブリ（各 **1.1〜1.7 KB**）に分離しています：
+
+| CPU アーキテクチャ | アセンブリファイル | フラグ | 主な対象デバイス |
+|---|---|---|---|
+| **ARM64 (AArch64 NEON)** | [src/awa_hot_arm64.S](src/awa_hot_arm64.S) (`1.5 KB`) | `-DAWA_USE_ARM64_ASM` | Apple Silicon, Raspberry Pi 4/5, Jetson, Cortex-A |
+| **ARM Cortex-M4F / M7 / M33 (Thumb-2 + FPv4-SP)** | [src/awa_hot_thumb2.S](src/awa_hot_thumb2.S) (`1.1 KB`) | `-DAWA_USE_THUMB2_ASM` | STM32F4/F7/H7, RP2350 (Pico 2), nRF52/53, Teensy 4 |
+| **RISC-V RV32IMFC / RV64GC (F-ext)** | [src/awa_hot_riscv.S](src/awa_hot_riscv.S) (`1.6 KB`) | `-DAWA_USE_RISCV_ASM` | **ESP32-P4**, CH32V307, RP2350 (Hazard3), Milk-V |
+| **Xtensa LX6 / LX7 (FPU + `loopnez`)** | [src/awa_hot_xtensa.S](src/awa_hot_xtensa.S) | `-DAWA_USE_XTENSA_ASM` | **ESP32**, **ESP32-S3** (Windowed & Call0 ABI 両対応) |
+| **x86-64 (SSE2)** | [src/awa_hot_x86_64.S](src/awa_hot_x86_64.S) (`1.4 KB`) | `-DAWA_USE_X86_64_ASM` | Intel / AMD SBC, Linux / macOS PC |
+| **FPU なし MCU（純 float32 C++）** | （不要・`-DAWA_EMBEDDED` のみ） | `-DAWA_EMBEDDED` | **ESP32-C3 / C6** (`rv32imc`), RP2040 (`cortex-m0+`) |
+
+WASM 版も `make wasm` で全モデル版（`web/awa_tts.wasm`）・252 B 専用版（`web/awa_tts_252b.wasm`）・G2P 版（`web/awa_g2p.wasm`）を一括ビルドできます（`VOCODER_TIER=2` も指定可能）。
 
 ---
 
@@ -90,9 +109,13 @@ make native
 ./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-754b.a5v2 \
   "おはようございます。今日もいい天気ですね。" out_754b.wav
 
-# 2c. 極限実験 500 B 音声モデルを使う場合（5,619 B G2P + 500 B 音声 = 5.98 KB）
+# 2c. 極限 500 B 音声モデルを使う場合（5,619 B G2P + 500 B 音声 = 5.98 KB）
 ./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-500b.a5hf \
   "おはようございます。今日もいい天気ですね。" out_500b.wav
+
+# 2d. 超極限実験 252 B 音声モデルを使う場合（5,619 B G2P + 252 B 音声 = 5.73 KB）
+./awa-tts --g2p ./awa-g2p models/awa-g2p-5kb.ag2u models/awa-voice-252b.a26 \
+  "おはようございます。今日もいい天気ですね。" out_252b.wav
 
 # 3. 漢字入力・macOS 標準 CFStringTokenizer（G2P モデル 0 B）
 ./awa-tts --g2p ./awa-g2p-cf cf models/awa-voice-2kb.k2fn \
@@ -131,6 +154,9 @@ make native
   - **Tied-Sign Hopfield FFN (`h += (ReLU(r @ w1) * ffn_s) @ w1^T`)**: FFN 出力行列 `w2` を 0 バイト化し、`w1` の転置と 24 個の符号付きゲイン `ffn_s`（興奮性＋抑制性）を共有。`D=14, H=24` の共有 ConvNeXt を 5-bit 精度のまま **ぴったり 500 バイト** に圧縮（推論時はロード時に `w2` へ畳み込み、ランタイム追加コストゼロ）
   - **メタデータ 60 B 化＋4-bit 差分パック per-channel スケール**: `out_v`（18 チャネル）の対数スケールを基準 1 B＋4-bit 差分 9 B（計 10 B）に圧縮し、層変調も 0 バイト Chebyshev 基底 `L_emb (12×3) @ film_w (3×28)` へ置換
   - **0 バイト調音結合（Coarticulated）物理スペクトル事前分布＋Fujisaki 抑揚・継続長事前分布**: 音素ごとの物理ホルマント分布を 5-tap 指数カーネル `[0.10, 0.22, 0.36, 0.22, 0.10]` で時間平滑化してからニューラル残差を加算。加えて `D=24` 大型 FP32 教師モデルからの出力・中間表現蒸留と NHV 型スペクトル収束＋ホルマント勾配損失で学習
+- **超極限実験音声モデル（252 B / `A26`）**:
+  - **4 B 話者物理 VTLN ＋ 0 B 音素適応調音バネ事前分布**: わずか 4 bytes（声道長ワープ・1 次傾斜・2 次中域カーブ・ホルマント Q 値）で 0 B 物理ホルマント表を話者声質へ写像し、音素クラス別の 3 段階バネ平滑（母音滑らか・破裂音鋭利）で調音結合を再現（事前分布単体で `-5.05 dB` 改善）
+  - **0 B 固定符号 Hopfield FFN & 0 B 固定双方向 EMA `dw` & 0 B 活性順ソート Markov 2-Context CABAC**: ReLU の正の斉次性により `ffn_s` を `[+1]*10, [-1]*10` に完全 0 B 化し、時間混合も 0 B 固定双方向 EMA＋1 次/2 次微分カーネルに置換。残る 224 B の単一ストリームに **Markov 2-Context CABAC (`prev==0` / `prev!=0`)**＋列優先・活性順ソート＋1 B `out_v` 解析的スケール曲線を適用し、全 844 パラメータ中 239 非ゼロ（`D=12, H=20, 14v+6n, sat15=0`）を **252 バイト（メタデータ 28 B＋重み 224 B）** に凝縮
 - **漢字 G2P モデル（5,619 B / `AG2U`）**:
   - 4 階層前方圧縮（Front-Coding）読みプール＋0 バイト音訓形態則
   - 2 候補漢字の **Flip-Default（値 0 bit 化）** ＋衝突除去済み 16-bit 文脈キーの Golomb-Rice 差分符号化
@@ -228,6 +254,9 @@ python3 train/train_voice.py --arch 754b --cache data/acoustic_cache.pt --out-di
 # 500 B 音声モデル（A5HF Tied-Sign Hopfield FFN）の学習
 python3 train/train_voice.py --arch 500b --cache data/acoustic_cache.pt --out-dir out
 
+# 252 B 音声モデル（A26 4 B VTLN + Fixed-Sign Hopfield + Markov CABAC）の学習
+python3 train/train_voice.py --arch 252b --cache data/acoustic_cache.pt --out-dir out
+
 # スタンドアローン漢字 G2P モデル（AG2U）の構築
 python3 train/build_g2p.py --corpus data/corpus_readings.jsonl --dict data/kanji_dict.json --out out/awa-g2p.ag2u
 ```
@@ -238,7 +267,8 @@ python3 train/build_g2p.py --corpus data/corpus_readings.jsonl --dict data/kanji
 
 - [demo/awa_tts_demo.mp4](demo/awa_tts_demo.mp4): `awa-voice-2kb.k2fn` (2.0 KB) + `awa-g2p-5kb.ag2u` (5.5 KB) の紹介動画（1080p 60fps）
 - [demo/awa_tts_compare_2kb_vs_754b.mp4](demo/awa_tts_compare_2kb_vs_754b.mp4): `2.0 KB (2,016 B)` vs `754 B` の同一セリフ聴き比べ比較動画（1080p 60fps）
-- [demo/awa_tts_compare_2kb_754b_500b.mp4](demo/awa_tts_compare_2kb_754b_500b.mp4): **`2.0 KB (2,016 B)` vs `754 B` vs `500 B` の 3 モデル聴き比べ比較動画**（1080p 60fps）
+- [demo/awa_tts_compare_2kb_754b_500b.mp4](demo/awa_tts_compare_2kb_754b_500b.mp4): `2.0 KB (2,016 B)` vs `754 B` vs `500 B` の 3 モデル聴き比べ比較動画（1080p 60fps）
+- [demo/awa_tts_compare_2kb_vs_252b.mp4](demo/awa_tts_compare_2kb_vs_252b.mp4): **`2.0 KB (2,016 B)` vs `252 B`（約 1/8・chibi-tts 比 1/12,600）の同一セリフ聴き比べ比較動画**（1080p 60fps）
 
 ---
 

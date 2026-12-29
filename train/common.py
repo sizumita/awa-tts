@@ -1121,3 +1121,262 @@ def calibrate_f0_bias(model, cal_batches) -> None:
                 errs.append((f0_t[vw] - f0_p[vw]).mean().item())
         if errs:
             model.f0_bias.data.add_(float(np.mean(errs)))
+
+
+# ---------------------------------------------------------------------------
+# A26 (252 B) Physics-First + 4 B VTLN + Markov 2-Context CABAC Helpers
+# ---------------------------------------------------------------------------
+def build_ortho_input_basis(in_dim: int, out_dim: int) -> np.ndarray:
+    """0-byte deterministic DCT-style orthogonal projection (in_dim, out_dim)."""
+    i = np.arange(in_dim, dtype=np.float64)[:, None]
+    j = np.arange(out_dim, dtype=np.float64)[None, :]
+    M = np.cos(math.pi * (i + 0.5) * (j + 0.5) / float(in_dim)) * math.sqrt(2.0 / float(in_dim))
+    return M.astype(np.float32)
+
+
+def build_fixed_bi_ema_dw(D: int) -> np.ndarray:
+    """0-byte multi-scale bidirectional EMA + Gaussian + 1st/2nd temporal derivative kernels (D, 1, 7)."""
+    templates = [
+        [0.00, 0.00, 0.00, 0.55, 0.27, 0.12, 0.06],
+        [0.06, 0.12, 0.27, 0.55, 0.00, 0.00, 0.00],
+        [0.00, 0.00, 0.00, 0.36, 0.28, 0.21, 0.15],
+        [0.15, 0.21, 0.28, 0.36, 0.00, 0.00, 0.00],
+        [0.05, 0.12, 0.21, 0.24, 0.21, 0.12, 0.05],
+        [0.00, 0.00, -0.50, 0.00, 0.50, 0.00, 0.00],
+        [0.00, 0.00, -0.35, 0.70, -0.35, 0.00, 0.00],
+        [0.00, 0.00, 0.20, 0.60, 0.20, 0.00, 0.00],
+        [0.00, 0.00, 0.00, 0.70, 0.30, 0.00, 0.00],
+        [0.00, 0.00, 0.30, 0.70, 0.00, 0.00, 0.00],
+        [-0.25, -0.25, 0.00, 0.00, 0.00, 0.25, 0.25],
+        [0.02, 0.08, 0.20, 0.40, 0.20, 0.08, 0.02],
+    ]
+    dw = np.zeros((D, 1, 7), dtype=np.float32)
+    for d in range(D):
+        dw[d, 0, :] = templates[d % len(templates)]
+    return dw
+
+
+def build_dw_3basis() -> np.ndarray:
+    return np.array([
+        [0.00, 0.00, 0.00, 0.35, 0.30, 0.20, 0.15],
+        [0.15, 0.20, 0.30, 0.35, 0.00, 0.00, 0.00],
+        [0.00, -0.25, -0.25, 0.00, 0.25, 0.25, 0.00],
+    ], dtype=np.float32)
+
+
+def build_phoneme_spring_class() -> np.ndarray:
+    cls = np.zeros((VOCAB, 3), dtype=np.float32)
+    smooth_ids = {8, 9, 10, 11, 12, 24, 28, 29, 30, 31, 35, 45, 46, 47}
+    sharp_ids = {18, 19, 22, 23, 26, 27, 33, 36, 38, 39, 40, 41, 43, 44, 49, 50, 51, 52}
+    for i in range(VOCAB):
+        if i in smooth_ids:
+            cls[i, 0] = 1.0
+        elif i in sharp_ids:
+            cls[i, 2] = 1.0
+        else:
+            cls[i, 1] = 1.0
+    return cls
+
+
+def adaptive_spring_coart(x: torch.Tensor, cls_w: torch.Tensor) -> torch.Tensor:
+    xp = F.pad(x, (0, 0, 2, 2), mode="replicate")
+    T = x.shape[1]
+    x_m2, x_m1, x_0, x_p1, x_p2 = xp[:, 0:T], xp[:, 1:T + 1], xp[:, 2:T + 2], xp[:, 3:T + 3], xp[:, 4:T + 4]
+    y_sm = 0.12 * (x_m2 + x_p2) + 0.23 * (x_m1 + x_p1) + 0.30 * x_0
+    y_md = 0.06 * (x_m2 + x_p2) + 0.18 * (x_m1 + x_p1) + 0.52 * x_0
+    y_sh = 0.02 * (x_m2 + x_p2) + 0.10 * (x_m1 + x_p1) + 0.76 * x_0
+    return cls_w[..., 0:1] * y_sm + cls_w[..., 1:2] * y_md + cls_w[..., 2:3] * y_sh
+
+
+def apply_vtln_4b(
+    prior_56xF: torch.Tensor, warp: torch.Tensor, tilt: torch.Tensor,
+    curve: torch.Tensor, fq: torch.Tensor,
+    u_grid: torch.Tensor, sin_u: torch.Tensor, tilt_grid: torch.Tensor, curv_grid: torch.Tensor,
+) -> torch.Tensor:
+    F_bins = prior_56xF.shape[-1]
+    u = (u_grid + float(F_bins - 1) * warp * sin_u).clamp(0.0, float(F_bins - 1) - 1e-4)
+    i0 = u.long()
+    i1 = (i0 + 1).clamp(max=F_bins - 1)
+    fr = (u - i0.float()).unsqueeze(0)
+    warped = prior_56xF[:, i0] * (1.0 - fr) + prior_56xF[:, i1] * fr
+    mu_p = warped.mean(dim=-1, keepdim=True)
+    shaped = mu_p + fq * (warped - mu_p)
+    return shaped + tilt * tilt_grid.unsqueeze(0) + curve * curv_grid.unsqueeze(0)
+
+
+def fit_2byte_glottal_phase_v2(phase12: np.ndarray) -> Tuple[int, int]:
+    ks = np.arange(12, dtype=np.float64)
+    decay = np.exp(-0.20 * ks)
+    best = (1e18, 0, 0)
+    for bi in range(16):
+        b = (bi / 15.0) * (math.pi * 0.55)
+        for pi in range(16):
+            phi = -math.pi * 0.5 + (pi / 15.0) * math.pi
+            basis = np.cos(b * ks + phi) * decay
+            denom = float(np.dot(basis, basis))
+            if denom < 1e-8:
+                continue
+            a_opt = float(np.dot(phase12, basis) / denom)
+            ai = int(np.clip(round(a_opt / (8.0 / 127.0)), -127, 127))
+            a = ai * (8.0 / 127.0)
+            err = float(np.mean((phase12 - a * basis) ** 2))
+            if err < best[0]:
+                best = (err, ai, (bi & 0x0F) | ((pi & 0x0F) << 4))
+    return best[1], best[2]
+
+
+def unpack_2byte_glottal_phase_v2(ai: int, bp_byte: int) -> np.ndarray:
+    ks = np.arange(12, dtype=np.float32)
+    a = float(ai) * (8.0 / 127.0)
+    b = (float(bp_byte & 0x0F) / 15.0) * (math.pi * 0.55)
+    phi = -math.pi * 0.5 + (float((bp_byte >> 4) & 0x0F) / 15.0) * math.pi
+    return (a * np.cos(b * ks + phi) * np.exp(-0.20 * ks)).astype(np.float32)
+
+
+def pack_u8_range(val: float, lo: float, hi: float) -> int:
+    return int(np.clip(round(((val - lo) / (hi - lo)) * 255.0), 0, 255))
+
+
+def unpack_u8_range(b: int, lo: float, hi: float) -> float:
+    return lo + (float(b) / 255.0) * (hi - lo)
+
+
+def pack_u4_pair(v0: float, lo0: float, hi0: float, v1: float, lo1: float, hi1: float) -> int:
+    q0 = int(np.clip(round(((v0 - lo0) / (hi0 - lo0)) * 15.0), 0, 15))
+    q1 = int(np.clip(round(((v1 - lo1) / (hi1 - lo1)) * 15.0), 0, 15))
+    return (q0 & 0x0F) | ((q1 & 0x0F) << 4)
+
+
+def unpack_u4_pair(byte: int, lo0: float, hi0: float, lo1: float, hi1: float) -> Tuple[float, float]:
+    return lo0 + (float(byte & 0x0F) / 15.0) * (hi0 - lo0), lo1 + (float((byte >> 4) & 0x0F) / 15.0) * (hi1 - lo1)
+
+
+def q_ste_range(val: torch.Tensor, lo: float, hi: float, levels: float = 255.0) -> torch.Tensor:
+    u = ((val.clamp(lo, hi) - lo) / (hi - lo)) * levels
+    uq = u + (torch.round(u) - u).detach()
+    return lo + (uq / levels) * (hi - lo)
+
+
+def range_encode_cabac(syms: np.ndarray, cdf0: np.ndarray, cdf1: np.ndarray) -> bytes:
+    TOP, HALF, QTR = 1 << 30, 1 << 29, 1 << 28
+    low, high, pending = 0, TOP - 1, 0
+    bits = []
+    prev_nz = 0
+    for s in syms.tolist():
+        cdf = cdf1 if prev_nz else cdf0
+        rng = high - low + 1
+        high = low + (rng * int(cdf[s + 1])) // CDF_TOT - 1
+        low = low + (rng * int(cdf[s])) // CDF_TOT
+        while True:
+            if high < HALF:
+                bits.append(0)
+                if pending:
+                    bits.extend([1] * pending); pending = 0
+            elif low >= HALF:
+                bits.append(1)
+                if pending:
+                    bits.extend([0] * pending); pending = 0
+                low -= HALF; high -= HALF
+            elif low >= QTR and high < 3 * QTR:
+                pending += 1; low -= QTR; high -= QTR
+            else:
+                break
+            low <<= 1
+            high = (high << 1) | 1
+        prev_nz = 1 if s != QMAX else 0
+    pending += 1
+    if low < QTR:
+        bits.append(0); bits.extend([1] * pending)
+    else:
+        bits.append(1); bits.extend([0] * pending)
+    pad = (-len(bits)) & 7
+    if pad:
+        bits.extend([0] * pad)
+    arr = np.array(bits, dtype=np.uint8).reshape(-1, 8)
+    return (arr @ (1 << np.arange(7, -1, -1, dtype=np.uint8))).astype(np.uint8).tobytes()
+
+
+def range_decode_cabac(data: bytes, n_syms: int, cdf0: np.ndarray, cdf1: np.ndarray) -> np.ndarray:
+    TOP, HALF, QTR = 1 << 30, 1 << 29, 1 << 28
+    nbits = len(data) * 8
+    bit_i = 0
+
+    def next_bit():
+        nonlocal bit_i
+        if bit_i < nbits:
+            b = (data[bit_i >> 3] >> (7 - (bit_i & 7))) & 1
+            bit_i += 1
+            return b
+        return 0
+
+    val = 0
+    for _ in range(30):
+        val = (val << 1) | next_bit()
+    low, high = 0, TOP - 1
+    out = np.empty(n_syms, dtype=np.int64)
+    prev_nz = 0
+    for i in range(n_syms):
+        cdf = cdf1 if prev_nz else cdf0
+        rng = high - low + 1
+        scaled = ((val - low + 1) * CDF_TOT - 1) // rng
+        lo_s, hi_s = 0, N_SYM
+        while lo_s + 1 < hi_s:
+            mid = (lo_s + hi_s) >> 1
+            if int(cdf[mid]) <= scaled:
+                lo_s = mid
+            else:
+                hi_s = mid
+        s = lo_s
+        out[i] = s
+        high = low + (rng * int(cdf[s + 1])) // CDF_TOT - 1
+        low = low + (rng * int(cdf[s])) // CDF_TOT
+        while True:
+            if high < HALF:
+                pass
+            elif low >= HALF:
+                val -= HALF; low -= HALF; high -= HALF
+            elif low >= QTR and high < 3 * QTR:
+                val -= QTR; low -= QTR; high -= QTR
+            else:
+                break
+            low <<= 1
+            high = (high << 1) | 1
+            val = (val << 1) | next_bit()
+        prev_nz = 1 if s != QMAX else 0
+    return out
+
+
+def fit_cabac_4byte_prior(syms: np.ndarray):
+    prev_nz = np.zeros(len(syms), dtype=bool)
+    if len(syms) > 1:
+        prev_nz[1:] = (syms[:-1] != QMAX)
+    s_c0 = syms[~prev_nz]
+    s_c1 = syms[prev_nz]
+    p0_0, b_0, bits0 = fit_best_2byte_prior(s_c0) if len(s_c0) > 0 else (200, 128, 0.0)
+    p0_1, b_1, bits1 = fit_best_2byte_prior(s_c1) if len(s_c1) > 0 else (100, 128, 0.0)
+    return (p0_0, b_0, p0_1, b_1), bits0 + bits1
+
+
+def rd_quant_cabac(
+    w: torch.Tensor, s: torch.Tensor, lp0_0, lb_0, lp0_1, lb_1, col_major: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    u = w / s
+    sat = F.relu(u.abs() - 13.8).pow(2).sum()
+    u_c = torch.clamp(u, -float(QMAX), float(QMAX))
+    q_int = u_c + (torch.round(u_c) - u_c).detach()
+    w_q = q_int * s
+
+    u_ord = (u_c.T if (col_major and u_c.ndim == 2) else u_c).abs().reshape(-1)
+    q_nz = torch.sigmoid(6.0 * (u_ord - 0.5))
+    q_prev = F.pad(q_nz[:-1], (1, 0), value=0.0)
+
+    def ctx_bits(lp0, lb):
+        p0 = 0.05 + 0.90 * torch.sigmoid(lp0)
+        beta = 0.15 + 2.50 * torch.sigmoid(lb)
+        norm_z = 2.0 * (torch.exp(-beta) - torch.exp(-beta * (QMAX + 1))) / (1.0 - torch.exp(-beta)).clamp_min(1e-5)
+        b_zero = -torch.log2(p0.clamp_min(1e-5))
+        b_nz = -torch.log2(((1.0 - p0) / norm_z.clamp_min(1e-5)).clamp_min(1e-6)) + (beta / math.log(2.0)) * u_ord.clamp_min(1.0)
+        return (1.0 - q_nz) * b_zero + q_nz * b_nz
+
+    bits = ((1.0 - q_prev) * ctx_bits(lp0_0, lb_0) + q_prev * ctx_bits(lp0_1, lb_1)).sum()
+    return w_q, bits, sat
