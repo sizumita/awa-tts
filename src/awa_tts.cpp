@@ -42,7 +42,8 @@ static constexpr int N_ART = 24;
 static constexpr int N_PROS = 16;
 static constexpr int QMAX = 15;
 static constexpr int N_SYM = 31;
-static constexpr int CDF_TOT = 16384;
+static constexpr int CDF_BITS = 14;
+static constexpr int CDF_TOT = 1 << CDF_BITS;
 static constexpr float LOG_STEP_B = 0.038f;
 static constexpr int SR = 24000;
 static constexpr int HOP = 256;
@@ -50,7 +51,14 @@ static constexpr int N_FFT_H = 512;
 static constexpr int N_BINS_H = 257;
 static constexpr int N_FFT_N = 256;
 static constexpr int N_BINS_N = 129;
-static constexpr double PI = 3.14159265358979323846;
+// Load-time math precision: encoder-exact double on native/WASM, float32 on MCUs (no soft-fp64 runtime).
+#ifdef AWA_EMBEDDED
+typedef float real;
+#else
+typedef double real;
+#endif
+consteval real operator""_r(long double v) { return (real)v; }
+static constexpr real PI = 3.14159265358979323846_r;
 
 // Minimal growable pod array (zero libc++ / std::vector overhead!)
 static void* vec_grow(void* d, int& cap, int c, size_t esz) {
@@ -115,17 +123,17 @@ static void unpack_i8(const uint8_t* b, int& at, float* out, int cnt) {
 
 // ---------------- Exact 30-Line Arithmetic / Range Decoder ----------------
 static void build_cdf(uint8_t p0_b, uint8_t beta_b, int64_t cdf[N_SYM + 1]) {
-    double p0 = 0.05 + (p0_b / 255.0) * 0.90;
-    double beta = 0.15 + (beta_b / 255.0) * 2.50;
-    double w[N_SYM], wsum = 0.0;
+    real p0 = 0.05_r + (p0_b / 255.0_r) * 0.90_r;
+    real beta = 0.15_r + (beta_b / 255.0_r) * 2.50_r;
+    real w[N_SYM], wsum = 0.0_r;
     for (int i = 0; i < N_SYM; i++) {
         int k = i - QMAX;
-        w[i] = (k == 0) ? 0.0 : std::exp(-beta * std::abs(k));
+        w[i] = (k == 0) ? 0.0_r : std::exp(-beta * std::abs(k));
         wsum += w[i];
     }
     int64_t counts[N_SYM], csum = 0;
     for (int i = 0; i < N_SYM; i++) {
-        double p = (i == QMAX) ? p0 : (1.0 - p0) * (w[i] / wsum);
+        real p = (i == QMAX) ? p0 : (1.0_r - p0) * (w[i] / wsum);
         int64_t c = (int64_t)std::llround(p * (CDF_TOT - N_SYM));
         if (c < 1) c = 1;
         counts[i] = c;
@@ -165,15 +173,15 @@ static void range_decode_cabac(const uint8_t* buf, int blen, int n_syms,
     for (int i = 0; i < n_syms; i++) {
         const int64_t* cdf = prev_nz ? cdf1 : cdf0;
         int64_t rng = hi - lo + 1;
-        int64_t scaled = ((val - lo + 1) * CDF_TOT - 1) / rng;
+        int64_t scaled = (val - lo + 1) * CDF_TOT - 1;
         int l = 0, r = N_SYM - 1;
         while (l < r) {
             int mid = (l + r + 1) >> 1;
-            if (cdf[mid] <= scaled) l = mid; else r = mid - 1;
+            if (cdf[mid] * rng <= scaled) l = mid; else r = mid - 1;
         }
         out[i] = (int16_t)(l - QMAX);
-        hi = lo + (rng * cdf[l + 1]) / CDF_TOT - 1;
-        lo = lo + (rng * cdf[l]) / CDF_TOT;
+        hi = lo + ((rng * cdf[l + 1]) >> CDF_BITS) - 1;
+        lo = lo + ((rng * cdf[l]) >> CDF_BITS);
         for (;;) {
             if (hi < HALF) {
             } else if (lo >= HALF) {
@@ -605,92 +613,92 @@ static void compute_prosody_v2(const int* ids, const int* pit, int L, float* fea
 }
 
 // ---------------- 0-Byte Analytic Japanese Physical Spectral Prior (A5V2 754B & A5HF 500B) ----------------
-static void build_analytic_spectral_prior_raw(double sh[VOCAB][64], double sn[VOCAB][32]) {
-    double mel_max = std::log1p(12000.0 / 700.0);
-    auto hz_to_mn = [&](double hz) { return std::log1p(hz / 700.0) / mel_max; };
-    auto bump = [&](double hz, double c_hz, double bw, double amp) {
-        double d = (hz_to_mn(hz) - hz_to_mn(c_hz)) / bw;
-        return amp * std::exp(-0.5 * d * d);
+static void build_analytic_spectral_prior_raw(real sh[VOCAB][64], real sn[VOCAB][32]) {
+    real mel_max = std::log1p(12000.0_r / 700.0_r);
+    auto hz_to_mn = [&](real hz) { return std::log1p(hz / 700.0_r) / mel_max; };
+    auto bump = [&](real hz, real c_hz, real bw, real amp) {
+        real d = (hz_to_mn(hz) - hz_to_mn(c_hz)) / bw;
+        return amp * std::exp(-0.5_r * d * d);
     };
-    double hz_h[64], mh_n[64], hz_n[32], mn_n[32];
+    real hz_h[64], mh_n[64], hz_n[32], mn_n[32];
     for (int m = 0; m < 64; m++) {
-        double mel = mel_max * m / 63.0;
-        hz_h[m] = 700.0 * std::expm1(mel); mh_n[m] = (double)m / 63.0;
+        real mel = mel_max * m / 63.0_r;
+        hz_h[m] = 700.0_r * std::expm1(mel); mh_n[m] = (real)m / 63.0_r;
     }
     for (int m = 0; m < 32; m++) {
-        double mel = mel_max * m / 31.0;
-        hz_n[m] = 700.0 * std::expm1(mel); mn_n[m] = (double)m / 31.0;
+        real mel = mel_max * m / 31.0_r;
+        hz_n[m] = 700.0_r * std::expm1(mel); mn_n[m] = (real)m / 31.0_r;
     }
-    std::memset(sh, 0, sizeof(double) * VOCAB * 64);
-    std::memset(sn, 0, sizeof(double) * VOCAB * 32);
+    std::memset(sh, 0, sizeof(real) * VOCAB * 64);
+    std::memset(sn, 0, sizeof(real) * VOCAB * 32);
     static const int SIL_IDS[] = {0,1,2,3,4,5,6,7,36};
-    for (int id : SIL_IDS) { for (int m = 0; m < 64; m++) sh[id][m] = -5.5; for (int m = 0; m < 32; m++) sn[id][m] = -4.5; }
-    static const double VF[5][3] = {{820,1400,2850},{320,2550,3300},{370,1450,2650},{540,2150,2950},{520,980,2750}};
+    for (int id : SIL_IDS) { for (int m = 0; m < 64; m++) sh[id][m] = -5.5_r; for (int m = 0; m < 32; m++) sn[id][m] = -4.5_r; }
+    static const real VF[5][3] = {{820,1400,2850},{320,2550,3300},{370,1450,2650},{540,2150,2950},{520,980,2750}};
     for (int v = 0; v < 5; v++) {
         int vid = 8 + v;
         for (int m = 0; m < 64; m++) {
-            sh[vid][m] = 1.6 - 3.6 * mh_n[m] + bump(hz_h[m], VF[v][0], 0.065, 2.2) + bump(hz_h[m], VF[v][1], 0.075, 1.7) + bump(hz_h[m], VF[v][2], 0.08, 0.9);
-            sh[vid + 5][m] = -4.0;
+            sh[vid][m] = 1.6_r - 3.6_r * mh_n[m] + bump(hz_h[m], VF[v][0], 0.065_r, 2.2_r) + bump(hz_h[m], VF[v][1], 0.075_r, 1.7_r) + bump(hz_h[m], VF[v][2], 0.08_r, 0.9_r);
+            sh[vid + 5][m] = -4.0_r;
         }
         for (int m = 0; m < 32; m++) {
-            sn[vid][m] = -1.8 + 0.8 * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12, 0.7);
-            sn[vid + 5][m] = -1.2 + 1.2 * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12, 1.4) + bump(hz_n[m], VF[v][2], 0.12, 1.0);
+            sn[vid][m] = -1.8_r + 0.8_r * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12_r, 0.7_r);
+            sn[vid + 5][m] = -1.2_r + 1.2_r * mn_n[m] + bump(hz_n[m], VF[v][1], 0.12_r, 1.4_r) + bump(hz_n[m], VF[v][2], 0.12_r, 1.0_r);
         }
     }
     static const int NAS[] = {24,28,35,45,46};
     for (int id : NAS) {
-        for (int m = 0; m < 64; m++) sh[id][m] = 1.0 - 4.8 * mh_n[m] + bump(hz_h[m], 300, 0.08, 2.2) + bump(hz_h[m], 1200, 0.10, 0.8);
-        for (int m = 0; m < 32; m++) sn[id][m] = -2.8 - 0.5 * mn_n[m];
+        for (int m = 0; m < 64; m++) sh[id][m] = 1.0_r - 4.8_r * mh_n[m] + bump(hz_h[m], 300, 0.08_r, 2.2_r) + bump(hz_h[m], 1200, 0.10_r, 0.8_r);
+        for (int m = 0; m < 32; m++) sn[id][m] = -2.8_r - 0.5_r * mn_n[m];
     }
     static const int LIQ[] = {29,30,31,47};
     for (int id : LIQ) {
-        for (int m = 0; m < 64; m++) sh[id][m] = 0.8 - 3.8 * mh_n[m] + bump(hz_h[m], 420, 0.09, 1.5) + bump(hz_h[m], 1650, 0.11, 1.1);
-        for (int m = 0; m < 32; m++) sn[id][m] = -2.2 + 0.3 * mn_n[m];
+        for (int m = 0; m < 64; m++) sh[id][m] = 0.8_r - 3.8_r * mh_n[m] + bump(hz_h[m], 420, 0.09_r, 1.5_r) + bump(hz_h[m], 1650, 0.11_r, 1.1_r);
+        for (int m = 0; m < 32; m++) sn[id][m] = -2.2_r + 0.3_r * mn_n[m];
     }
     static const int VST[] = {19,21,23,26,33,34,41,43,50,52};
     for (int id : VST) {
-        double ff = (id == 21) ? 5200.0 : ((id == 33) ? 3600.0 : 2200.0);
-        for (int m = 0; m < 64; m++) sh[id][m] = -0.8 - 4.2 * mh_n[m] + bump(hz_h[m], 280, 0.09, 1.6);
-        for (int m = 0; m < 32; m++) sn[id][m] = -1.6 + bump(hz_n[m], ff, 0.14, 1.8);
+        real ff = (id == 21) ? 5200.0_r : ((id == 33) ? 3600.0_r : 2200.0_r);
+        for (int m = 0; m < 64; m++) sh[id][m] = -0.8_r - 4.2_r * mh_n[m] + bump(hz_h[m], 280, 0.09_r, 1.6_r);
+        for (int m = 0; m < 32; m++) sn[id][m] = -1.6_r + bump(hz_n[m], ff, 0.14_r, 1.8_r);
     }
     static const int UST[] = {18,22,27,40,44,49,51};
     for (int id : UST) {
-        double bf = (id==18||id==40||id==51) ? 2600.0 : ((id==22||id==49) ? 4200.0 : 1500.0);
-        for (int m = 0; m < 64; m++) sh[id][m] = -4.2;
-        for (int m = 0; m < 32; m++) sn[id][m] = -1.4 + bump(hz_n[m], bf, 0.16, 1.8);
+        real bf = (id==18||id==40||id==51) ? 2600.0_r : ((id==22||id==49) ? 4200.0_r : 1500.0_r);
+        for (int m = 0; m < 64; m++) sh[id][m] = -4.2_r;
+        for (int m = 0; m < 32; m++) sn[id][m] = -1.4_r + bump(hz_n[m], bf, 0.16_r, 1.8_r);
     }
-    struct FC { int id; double cf; };
+    struct FC { int id; real cf; };
     static const FC FRICS[] = {{20,6800},{39,6200},{37,3800},{38,4000},{25,2200},{42,3200},{32,2600},{48,3000}};
     for (const auto& fc : FRICS) {
-        for (int m = 0; m < 64; m++) sh[fc.id][m] = -4.6;
-        for (int m = 0; m < 32; m++) sn[fc.id][m] = -1.0 + 1.0 * mn_n[m] + bump(hz_n[m], fc.cf, 0.15, 2.8);
+        for (int m = 0; m < 64; m++) sh[fc.id][m] = -4.6_r;
+        for (int m = 0; m < 32; m++) sn[fc.id][m] = -1.0_r + 1.0_r * mn_n[m] + bump(hz_n[m], fc.cf, 0.15_r, 2.8_r);
     }
 }
 
 #if !defined(AWA_ONLY_A26) || (AWA_VOCODER_TIER != 3)
-static void compute_dct_pinv(int K, int M, double* Bpinv) {
-    double B[32 * 64], A[32][64];
+static void compute_dct_pinv(int K, int M, real* Bpinv) {
+    real B[32 * 64], A[32][64];
     for (int m = 0; m < M; m++) {
-        double th = ((double)m / (double)(M - 1)) * PI;
-        for (int k = 0; k < K; k++) B[k * M + m] = std::cos((double)k * th);
+        real th = ((real)m / (real)(M - 1)) * PI;
+        for (int k = 0; k < K; k++) B[k * M + m] = std::cos((real)k * th);
     }
     for (int i = 0; i < K; i++) {
         for (int j = 0; j < K; j++) {
-            double s = 0; for (int m = 0; m < M; m++) s += B[i * M + m] * B[j * M + m];
-            A[i][j] = s; A[i][K + j] = (i == j) ? 1.0 : 0.0;
+            real s = 0; for (int m = 0; m < M; m++) s += B[i * M + m] * B[j * M + m];
+            A[i][j] = s; A[i][K + j] = (i == j) ? 1.0_r : 0.0_r;
         }
     }
     for (int i = 0; i < K; i++) {
-        double piv = A[i][i];
+        real piv = A[i][i];
         for (int j = 0; j < 2 * K; j++) A[i][j] /= piv;
         for (int r = 0; r < K; r++) if (r != i) {
-            double f = A[r][i];
+            real f = A[r][i];
             for (int j = 0; j < 2 * K; j++) A[r][j] -= f * A[i][j];
         }
     }
     for (int i = 0; i < K; i++)
         for (int m = 0; m < M; m++) {
-            double s = 0; for (int j = 0; j < K; j++) s += A[i][K + j] * B[j * M + m];
+            real s = 0; for (int j = 0; j < K; j++) s += A[i][K + j] * B[j * M + m];
             Bpinv[i * M + m] = s;
         }
 }
@@ -698,27 +706,27 @@ static void compute_dct_pinv(int K, int M, double* Bpinv) {
 
 #ifndef AWA_ONLY_A26
 static void build_analytic_spectral_prior(int ch, int cn, Vec<float>& prior_h, Vec<float>& prior_n) {
-    double Bh_pinv[32 * 64], Bn_pinv[16 * 32];
+    real Bh_pinv[32 * 64], Bn_pinv[16 * 32];
     compute_dct_pinv(ch, 64, Bh_pinv);
     compute_dct_pinv(cn, 32, Bn_pinv);
 
-    static double sh[VOCAB][64], sn[VOCAB][32];
+    static real sh[VOCAB][64], sn[VOCAB][32];
     build_analytic_spectral_prior_raw(sh, sn);
 
     prior_h.resize(VOCAB * ch); prior_n.resize(VOCAB * cn);
     for (int k = 0; k < ch; k++) {
-        double mean = 0;
+        real mean = 0;
         for (int id = 0; id < VOCAB; id++) {
-            double acc = 0; for (int m = 0; m < 64; m++) acc += sh[id][m] * Bh_pinv[k * 64 + m];
+            real acc = 0; for (int m = 0; m < 64; m++) acc += sh[id][m] * Bh_pinv[k * 64 + m];
             prior_h[id * ch + k] = (float)acc; mean += acc;
         }
         mean /= VOCAB;
         for (int id = 0; id < VOCAB; id++) prior_h[id * ch + k] -= (float)mean;
     }
     for (int k = 0; k < cn; k++) {
-        double mean = 0;
+        real mean = 0;
         for (int id = 0; id < VOCAB; id++) {
-            double acc = 0; for (int m = 0; m < 32; m++) acc += sn[id][m] * Bn_pinv[k * 32 + m];
+            real acc = 0; for (int m = 0; m < 32; m++) acc += sn[id][m] * Bn_pinv[k * 32 + m];
             prior_n[id * cn + k] = (float)acc; mean += acc;
         }
         mean /= VOCAB;
@@ -729,22 +737,22 @@ static void build_analytic_spectral_prior(int ch, int cn, Vec<float>& prior_h, V
 
 static void build_analytic_spectral_prior_mel(Vec<float>& prior_sh64, Vec<float>& prior_sn32) {
     static constexpr int N_ACTIVE_SYMS = 53;
-    auto sh = (double(*)[64])std::malloc(sizeof(double) * VOCAB * 64);
-    auto sn = (double(*)[32])std::malloc(sizeof(double) * VOCAB * 32);
+    auto sh = (real(*)[64])std::malloc(sizeof(real) * VOCAB * 64);
+    auto sn = (real(*)[32])std::malloc(sizeof(real) * VOCAB * 32);
     build_analytic_spectral_prior_raw(sh, sn);
     prior_sh64.resize(VOCAB * 64); prior_sn32.resize(VOCAB * 32);
     std::memset(prior_sh64.d, 0, (size_t)(VOCAB * 64) * sizeof(float));
     std::memset(prior_sn32.d, 0, (size_t)(VOCAB * 32) * sizeof(float));
     for (int m = 0; m < 64; m++) {
-        double mean = 0;
+        real mean = 0;
         for (int id = 0; id < N_ACTIVE_SYMS; id++) mean += sh[id][m];
-        mean /= (double)N_ACTIVE_SYMS;
+        mean /= (real)N_ACTIVE_SYMS;
         for (int id = 0; id < N_ACTIVE_SYMS; id++) prior_sh64[id * 64 + m] = (float)(sh[id][m] - mean);
     }
     for (int m = 0; m < 32; m++) {
-        double mean = 0;
+        real mean = 0;
         for (int id = 0; id < N_ACTIVE_SYMS; id++) mean += sn[id][m];
-        mean /= (double)N_ACTIVE_SYMS;
+        mean /= (real)N_ACTIVE_SYMS;
         for (int id = 0; id < N_ACTIVE_SYMS; id++) prior_sn32[id * 32 + m] = (float)(sn[id][m] - mean);
     }
     std::free(sh);
@@ -753,24 +761,24 @@ static void build_analytic_spectral_prior_mel(Vec<float>& prior_sh64, Vec<float>
 
 static void apply_vtln_4b_inplace(Vec<float>& tbl, int F_bins, float warp, float tilt, float curve, float fq) {
     float tmp[64];
-    double fm1 = (double)(F_bins - 1);
+    real fm1 = (real)(F_bins - 1);
     for (int id = 0; id < VOCAB; id++) {
         float* row = tbl.d + id * F_bins;
-        double mu = 0.0;
+        real mu = 0.0_r;
         for (int m = 0; m < F_bins; m++) {
-            double u = (double)m + fm1 * (double)warp * std::sin(((double)m / fm1) * PI);
-            if (u < 0.0) u = 0.0;
-            else if (u > fm1 - 1e-4) u = fm1 - 1e-4;
+            real u = (real)m + fm1 * (real)warp * std::sin(((real)m / fm1) * PI);
+            if (u < 0.0_r) u = 0.0_r;
+            else if (u > fm1 - 1e-4_r) u = fm1 - 1e-4_r;
             int i0 = (int)u;
             int i1 = (i0 + 1 < F_bins) ? (i0 + 1) : (F_bins - 1);
-            float fr = (float)(u - (double)i0);
+            float fr = (float)(u - (real)i0);
             float wv = row[i0] * (1.0f - fr) + row[i1] * fr;
             tmp[m] = wv;
-            mu += (double)wv;
+            mu += (real)wv;
         }
-        float mu_f = (float)(mu / (double)F_bins);
+        float mu_f = (float)(mu / (real)F_bins);
         for (int m = 0; m < F_bins; m++) {
-            float tg = (float)((double)m / fm1 - 0.5);
+            float tg = (float)((real)m / fm1 - 0.5_r);
             float cg = tg * tg - (1.0f / 12.0f);
             row[m] = mu_f + fq * (tmp[m] - mu_f) + tilt * tg + curve * cg;
         }
@@ -781,13 +789,13 @@ static void apply_vtln_4b_inplace(Vec<float>& tbl, int F_bins, float warp, float
 static void project_mel_prior_to_mcep(const Vec<float>& sh64, const Vec<float>& sn32,
                                       int ch, int cn, Vec<float>& prior_h, Vec<float>& prior_n) {
     auto proj = [](const float* src, int F_bins, int K, Vec<float>& dst) {
-        double Bpinv[32 * 64];
+        real Bpinv[32 * 64];
         compute_dct_pinv(K, F_bins, Bpinv);
         dst.resize(VOCAB * K);
         for (int id = 0; id < VOCAB; id++)
             for (int k = 0; k < K; k++) {
-                double acc = 0;
-                for (int m = 0; m < F_bins; m++) acc += (double)src[id * F_bins + m] * Bpinv[k * F_bins + m];
+                real acc = 0;
+                for (int m = 0; m < F_bins; m++) acc += (real)src[id * F_bins + m] * Bpinv[k * F_bins + m];
                 dst[id * K + k] = (float)acc;
             }
     };
@@ -920,41 +928,41 @@ struct Model {
             for (int d = 0; d < D; d++) out_n_T[k * D + d] = out_n[d * cn + k] * sc;
         }
 #if AWA_VOCODER_TIER == 3
-        double mel_max = std::log1p(12000.0 / 700.0);
+        real mel_max = std::log1p(12000.0_r / 700.0_r);
 #ifndef AWA_ONLY_A26
         if (has_coart_prior)
 #endif
         {
             Bh64.resize(ch * 64); Bn32.resize(cn * 32);
             for (int m = 0; m < 64; m++) {
-                double th = ((double)m / 63.0) * PI;
-                for (int k = 0; k < ch; k++) Bh64[k * 64 + m] = (float)std::cos((double)k * th);
+                real th = ((real)m / 63.0_r) * PI;
+                for (int k = 0; k < ch; k++) Bh64[k * 64 + m] = (float)std::cos((real)k * th);
             }
             for (int m = 0; m < 32; m++) {
-                double th = ((double)m / 31.0) * PI;
-                for (int k = 0; k < cn; k++) Bn32[k * 32 + m] = (float)std::cos((double)k * th);
+                real th = ((real)m / 31.0_r) * PI;
+                for (int k = 0; k < cn; k++) Bn32[k * 32 + m] = (float)std::cos((real)k * th);
             }
             for (int b = 0; b < N_BINS_H; b++) {
-                double u = (std::log1p((12000.0 * b / (N_BINS_H - 1)) / 700.0) / mel_max) * 63.0;
+                real u = (std::log1p((12000.0_r * b / (N_BINS_H - 1)) / 700.0_r) / mel_max) * 63.0_r;
                 int idx = (int)u; if (idx > 62) idx = 62;
-                hi0[b] = idx; hfr[b] = (float)(u - (double)idx);
+                hi0[b] = idx; hfr[b] = (float)(u - (real)idx);
             }
             for (int b = 0; b < N_BINS_N; b++) {
-                double u = (std::log1p((12000.0 * b / (N_BINS_N - 1)) / 700.0) / mel_max) * 31.0;
+                real u = (std::log1p((12000.0_r * b / (N_BINS_N - 1)) / 700.0_r) / mel_max) * 31.0_r;
                 int idx = (int)u; if (idx > 30) idx = 30;
-                ni0[b] = idx; nfr[b] = (float)(u - (double)idx);
+                ni0[b] = idx; nfr[b] = (float)(u - (real)idx);
             }
         }
 #ifndef AWA_ONLY_A26
         else {
             Bh.resize(ch * N_BINS_H); Bn.resize(cn * N_BINS_N);
             for (int b = 0; b < N_BINS_H; b++) {
-                double th = (std::log1p((12000.0 * b / (N_BINS_H - 1)) / 700.0) / mel_max) * PI;
-                for (int k = 0; k < ch; k++) Bh[k * N_BINS_H + b] = (float)std::cos((double)k * th);
+                real th = (std::log1p((12000.0_r * b / (N_BINS_H - 1)) / 700.0_r) / mel_max) * PI;
+                for (int k = 0; k < ch; k++) Bh[k * N_BINS_H + b] = (float)std::cos((real)k * th);
             }
             for (int b = 0; b < N_BINS_N; b++) {
-                double th = (std::log1p((12000.0 * b / (N_BINS_N - 1)) / 700.0) / mel_max) * PI;
-                for (int k = 0; k < cn; k++) Bn[k * N_BINS_N + b] = (float)std::cos((double)k * th);
+                real th = (std::log1p((12000.0_r * b / (N_BINS_N - 1)) / 700.0_r) / mel_max) * PI;
+                for (int k = 0; k < cn; k++) Bn[k * N_BINS_N + b] = (float)std::cos((real)k * th);
             }
         }
 #endif
@@ -996,11 +1004,11 @@ struct Model {
             int8_t gp_a = (int8_t)data[at++];
             uint8_t gp_bp = data[at++];
             {
-                double ga = (double)gp_a * (8.0 / 127.0);
-                double gb = ((double)(gp_bp & 0x0F) / 15.0) * (PI * 0.55);
-                double gphi = -PI * 0.5 + ((double)((gp_bp >> 4) & 0x0F) / 15.0) * PI;
+                real ga = (real)gp_a * (8.0_r / 127.0_r);
+                real gb = ((real)(gp_bp & 0x0F) / 15.0_r) * (PI * 0.55_r);
+                real gphi = -PI * 0.5_r + ((real)((gp_bp >> 4) & 0x0F) / 15.0_r) * PI;
                 for (int k = 0; k < 12; k++)
-                    glottal_phase[k] = (float)(ga * std::cos(gb * (double)k + gphi) * std::exp(-0.20 * (double)k));
+                    glottal_phase[k] = (float)(ga * std::cos(gb * (real)k + gphi) * std::exp(-0.20_r * (real)k));
             }
             float grp_s[5];
             for (int g = 0; g < 5; g++) grp_s[g] = std::exp((float)(int8_t)data[at++] * LOG_STEP_B);
@@ -1059,10 +1067,10 @@ struct Model {
 
             // 1. Fold 0-byte orthogonal DCT R_in + in_u @ in_v into in_proj (40 x 12)
             in_proj.resize((N_ART + N_PROS) * D);
-            double sc_in = std::sqrt(2.0 / (double)(N_ART + N_PROS));
+            real sc_in = std::sqrt(2.0_r / (real)(N_ART + N_PROS));
             for (int i = 0; i < N_ART + N_PROS; i++)
                 for (int d = 0; d < D; d++) {
-                    double r_in = std::cos(PI * ((double)i + 0.5) * ((double)d + 0.5) / (double)(N_ART + N_PROS)) * sc_in;
+                    real r_in = std::cos(PI * ((real)i + 0.5_r) * ((real)d + 0.5_r) / (real)(N_ART + N_PROS)) * sc_in;
                     float ad = 0;
                     for (int r = 0; r < in_r; r++) ad += in_u[i * in_r + r] * in_v[r * D + d];
                     in_proj[i * D + d] = (float)r_in + ad;
@@ -1096,10 +1104,10 @@ struct Model {
                 }
             // 3. Fold optional 0-byte ortho core + Fixed-Sign Hopfield ([+1]*H/2, [-1]*H/2) into w2
             if (ortho_core) {
-                double sc_c = std::sqrt(2.0 / (double)D);
+                real sc_c = std::sqrt(2.0_r / (real)D);
                 for (int d = 0; d < D; d++)
                     for (int j = 0; j < H; j++)
-                        w1[d * H + j] += c_core * (float)(std::cos(PI * ((double)d + 0.5) * ((double)j + 0.5) / (double)D) * sc_c);
+                        w1[d * H + j] += c_core * (float)(std::cos(PI * ((real)d + 0.5_r) * ((real)j + 0.5_r) / (real)D) * sc_c);
             }
             for (int j = 0; j < H; j++) {
                 float sgn = (j < H / 2) ? 1.0f : -1.0f;
@@ -1538,7 +1546,7 @@ static bool synthesize_pcm(const Model& M, const char* text, Vec<float>& pcm) {
     int cur = 0;
     for (int i = 0; i < L; i++) {
         int di = dur[i];
-        float log_di = (float)std::log1p((double)di) * 0.25f;
+        float log_di = (float)std::log1p((real)di) * 0.25f;
         for (int off = 0; off < di; off++, cur++) {
             ix[cur] = i;
             float rel = ((float)off + 0.5f) / (float)di;
@@ -1585,14 +1593,14 @@ static bool synthesize_pcm(const Model& M, const char* text, Vec<float>& pcm) {
         f0_macro[t] = r1 * r1 * fq[0] + 2.0f * r0 * r1 * fq[1] + r0 * r0 * fq[2];
     }
     auto softplus_clamp = [](float x) {
-        float v = (x > 20.0f) ? x : (float)std::log1p(std::exp((double)x));
+        float v = (x > 20.0f) ? x : (float)std::log1p(std::exp((real)x));
         return v < 0.15f ? 0.15f : (v > 5.0f ? 5.0f : v);
     };
     float tf = softplus_clamp(M.f0_tau[0]), tb = softplus_clamp(M.f0_tau[1]);
     float kern[11], ksum = 0;
-    for (int k = 0; k < 5; k++) { kern[k] = (float)std::exp(-(double)(5 - k) / (double)tf); ksum += kern[k]; }
+    for (int k = 0; k < 5; k++) { kern[k] = (float)std::exp(-(real)(5 - k) / (real)tf); ksum += kern[k]; }
     kern[5] = 1.0f; ksum += 1.0f;
-    for (int k = 0; k < 5; k++) { kern[6 + k] = (float)std::exp(-(double)(k + 1) / (double)tb); ksum += kern[6 + k]; }
+    for (int k = 0; k < 5; k++) { kern[6 + k] = (float)std::exp(-(real)(k + 1) / (real)tb); ksum += kern[6 + k]; }
     for (int k = 0; k < 11; k++) kern[k] /= ksum;
 
     Vec<float> f0; f0.resize(T);
