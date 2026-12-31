@@ -13,6 +13,8 @@
 // void awa_win_mul_asm(float* dst, const float* a, const float* b, int n)
 //   r0=dst, r1=a, r2=b, r3=n
 // =============================================================================
+.section .text.awa_win_mul_asm,"ax",%progbits
+.p2align 2
 .globl awa_win_mul_asm
 .thumb_func
 awa_win_mul_asm:
@@ -31,6 +33,8 @@ awa_win_mul_asm:
 // void awa_ola_add_asm(float* dst, const float* a, const float* b, int n)
 //   r0=dst, r1=a, r2=b, r3=n
 // =============================================================================
+.section .text.awa_ola_add_asm,"ax",%progbits
+.p2align 2
 .globl awa_ola_add_asm
 .thumb_func
 awa_ola_add_asm:
@@ -50,6 +54,8 @@ awa_ola_add_asm:
 // void awa_cmul_inplace_asm(float* xr, float* xi, const float* hr, const float* hi, int n)
 //   r0=xr, r1=xi, r2=hr, r3=hi, [sp,#0]=n
 // =============================================================================
+.section .text.awa_cmul_inplace_asm,"ax",%progbits
+.p2align 2
 .globl awa_cmul_inplace_asm
 .thumb_func
 awa_cmul_inplace_asm:
@@ -77,6 +83,8 @@ awa_cmul_inplace_asm:
 //   Tier 2 Zero-FFT MCU & Tier 1 APU harmonic wavetable oscillator!
 //   r0=wt, r1=n, r2=params ({amp, c0, s0, cw, sw})
 // =============================================================================
+.section .text.awa_wt_add_harm_asm,"ax",%progbits
+.p2align 2
 .globl awa_wt_add_harm_asm
 .thumb_func
 awa_wt_add_harm_asm:
@@ -101,6 +109,7 @@ awa_wt_add_harm_asm:
 // void awa_rms_norm_asm(float* x, int T, int D)
 //   r0=x, r1=T, r2=D
 // =============================================================================
+.text
 .globl awa_rms_norm_asm
 .thumb_func
 awa_rms_norm_asm:
@@ -145,6 +154,8 @@ awa_rms_norm_asm:
 //                         int M, int half)
 //   r0=re, r1=im, r2=wr_s, r3=wi_s, [sp,#0]=M, [sp,#4]=half
 // =============================================================================
+.section .text.awa_cfft_stage_asm,"ax",%progbits
+.p2align 2
 .globl awa_cfft_stage_asm
 .thumb_func
 awa_cfft_stage_asm:
@@ -197,6 +208,7 @@ awa_cfft_stage_asm:
 //   32-bit offsets: 0=h, 4=r_buf, 8=gb, 12=dw_T, 16=w1_T, 20=w2,
 //                   24=T, 28=H_act, 32=ksz, 36=loop_off, 40=loops, 44=n_loops
 // =============================================================================
+.text
 .globl awa_run_stack_d12_asm
 .thumb_func
 awa_run_stack_d12_asm:

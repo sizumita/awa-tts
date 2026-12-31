@@ -43,6 +43,8 @@
 // void awa_win_mul_asm(float* dst, const float* a, const float* b, int n)
 //   a0=dst, a1=a, a2=b, a3=n
 // =============================================================================
+.section .text.awa_win_mul_asm,"ax",%progbits
+.p2align 2
 .globl awa_win_mul_asm
 awa_win_mul_asm:
     blez    a3, .Lwm_done
@@ -63,6 +65,8 @@ awa_win_mul_asm:
 // void awa_ola_add_asm(float* dst, const float* a, const float* b, int n)
 //   a0=dst, a1=a, a2=b, a3=n
 // =============================================================================
+.section .text.awa_ola_add_asm,"ax",%progbits
+.p2align 2
 .globl awa_ola_add_asm
 awa_ola_add_asm:
     blez    a3, .Loa_done
@@ -84,6 +88,8 @@ awa_ola_add_asm:
 // void awa_cmul_inplace_asm(float* xr, float* xi, const float* hr, const float* hi, int n)
 //   a0=xr, a1=xi, a2=hr, a3=hi, a4=n
 // =============================================================================
+.section .text.awa_cmul_inplace_asm,"ax",%progbits
+.p2align 2
 .globl awa_cmul_inplace_asm
 awa_cmul_inplace_asm:
     blez    a4, .Lcm_done
@@ -112,6 +118,8 @@ awa_cmul_inplace_asm:
 //   Tier 2 Zero-FFT MCU & Tier 1 APU harmonic wavetable oscillator!
 //   a0=wt, a1=n, a2=params ({amp, c0, s0, cw, sw})
 // =============================================================================
+.section .text.awa_wt_add_harm_asm,"ax",%progbits
+.p2align 2
 .globl awa_wt_add_harm_asm
 awa_wt_add_harm_asm:
     blez    a1, .Lwt_done
@@ -139,6 +147,7 @@ awa_wt_add_harm_asm:
 // void awa_rms_norm_asm(float* x, int T, int D)
 //   a0=x, a1=T, a2=D
 // =============================================================================
+.text
 .globl awa_rms_norm_asm
 awa_rms_norm_asm:
     blez    a1, .Lrn_done
@@ -183,6 +192,8 @@ awa_rms_norm_asm:
 //                         int M, int half)
 //   a0=re, a1=im, a2=wr_s, a3=wi_s, a4=M, a5=half
 // =============================================================================
+.section .text.awa_cfft_stage_asm,"ax",%progbits
+.p2align 2
 .globl awa_cfft_stage_asm
 awa_cfft_stage_asm:
     slli    a6, a5, 1           // len = half << 1
@@ -235,6 +246,7 @@ awa_cfft_stage_asm:
 // void awa_run_stack_d12_asm(const AwaD12Args* args)
 //   Register-resident D=12 (252B A26): keeps ALL 12 channels ct[0..11] in fs0..fs11!
 // =============================================================================
+.text
 .globl awa_run_stack_d12_asm
 awa_run_stack_d12_asm:
     addi    sp, sp, -(16*PTRSZ + 48 + 48)

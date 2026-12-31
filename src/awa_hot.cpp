@@ -15,6 +15,13 @@
 #endif
 #include "awa_hot.h"
 
+// MCU builds export the fast math once from this TU; the shim's std::exp/log/sin/cos in awa_tts.cpp link to it.
+#ifdef AWA_EMBEDDED
+#define AWA_MATH_FN
+#else
+#define AWA_MATH_FN static inline
+#endif
+
 static inline float hot_sqrtf(float x) {
 #ifdef AWA_EMBEDDED
     return awa_emb_math::sqrtf_fast(x);
@@ -125,7 +132,7 @@ static void wasm_polar_4x(const float* __restrict lm, const float* __restrict ph
 #endif
 
 // Pure-float32 fast logf (< 1e-5 relative error, ZERO double / ZERO libm -> ideal for ESP32 & WASM!)
-static inline float fast_logf(float x) {
+AWA_MATH_FN float fast_logf(float x) {
     if (x <= 1e-30f) return -69.07755f;
     uint32_t u; __builtin_memcpy(&u, &x, 4);
     int e = (int)((u >> 23) & 0xFFu) - 127;
@@ -139,7 +146,7 @@ static inline float fast_logf(float x) {
 }
 
 // Branchless SIMD-vectorizable fast expf & sincosf (< 1e-6 relative error!)
-static inline float fast_expf(float x) {
+AWA_MATH_FN float fast_expf(float x) {
     x = x < -80.0f ? -80.0f : (x > 80.0f ? 80.0f : x);
     float kd = __builtin_floorf(x * 1.44269504f + 0.5f);
     int k = (int)kd;
@@ -150,9 +157,9 @@ static inline float fast_expf(float x) {
     return p * sc;
 }
 
-static inline void fast_sincosf(float x, float& s_out, float& c_out) {
+AWA_MATH_FN void fast_sincosf(float x, float& s_out, float& c_out) {
     float kd = __builtin_floorf(x * 0.63661977f + 0.5f);
-    int q = ((int)(int64_t)kd) & 3;
+    int q = (int)kd & 3;
     float r = (x - kd * 1.57079637f) + kd * 4.371139e-8f;
     float r2 = r * r;
     float sv = r * (1.0f + r2 * (-0.16666667f + r2 * (0.00833333f - r2 * 0.0001984127f)));
@@ -941,6 +948,11 @@ static inline float eval_mel_dct(const float* __restrict z, int n_coeff, float h
     return acc < -14.0f ? -14.0f : (acc > 6.0f ? 6.0f : acc);
 }
 
+static inline float frame_hz(const float* logf0, int t, int T) {
+    float hz = 200.0f * fast_expf(logf0[t < T ? t : T - 1]);
+    return hz < 50.0f ? 50.0f : (hz > 1100.0f ? 1100.0f : hz);
+}
+
 #if AWA_VOCODER_TIER == 2
 void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict zh_all, const float* __restrict zn_all,
                          int T, int ch, int cn, const float* __restrict phase, int n_phase,
@@ -965,10 +977,8 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
     float x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
 
     for (int t = 0; t < T; t++) {
-        float f_cur = 200.0f * fast_expf(logf0[t]);
-        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
-        float f_nxt = 200.0f * fast_expf(logf0[t + 1 < T ? t + 1 : T - 1]);
-        if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
+        float f_cur = frame_hz(logf0, t, T);
+        float f_nxt = frame_hz(logf0, t + 1, T);
 
         const float* zh = zh_all + t * ch;
         float h_nyq = 0.46f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
@@ -1068,8 +1078,7 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
 
     float max_v_amp = 1e-4f, max_n_amp = 1e-4f;
     for (int t = 0; t < T; t++) {
-        float f_cur = 200.0f * fast_expf(logf0[t]);
-        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
+        float f_cur = frame_hz(logf0, t, T);
         const float* zh = zh_all + t * ch;
         float h_nyq = 0.45f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
         int n_harm = (int)(3600.0f / f_cur); if (n_harm < 2) n_harm = 2; if (n_harm > 12) n_harm = 12;
@@ -1136,10 +1145,8 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
     };
 
     for (int t = 0; t < T; t++) {
-        float f_cur = 200.0f * fast_expf(logf0[t]);
-        if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
-        float f_nxt = 200.0f * fast_expf(logf0[t + 1 < T ? t + 1 : T - 1]);
-        if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
+        float f_cur = frame_hz(logf0, t, T);
+        float f_nxt = frame_hz(logf0, t + 1, T);
         float df = (f_nxt - f_cur) * (1.0f / (float)HOP), f = f_cur;
         float gv_tgt = quant_vol4(frame_v_amp[t], max_v_amp);
         float gn_tgt = quant_vol4(frame_n_amp[t], max_n_amp);

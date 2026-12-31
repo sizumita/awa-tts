@@ -11,45 +11,12 @@ void* realloc(void*, size_t);
 void  free(void*);
 }
 
+// Defined once in awa_hot.cpp
+float fast_logf(float x);
+float fast_expf(float x);
+void fast_sincosf(float x, float& s_out, float& c_out);
+
 namespace awa_emb_math {
-static inline float expf_fast(float x) {
-    if (x < -80.0f) return 0.0f;
-    if (x > 80.0f) return 5.540622e34f;
-    float kd = __builtin_floorf(x * 1.44269504f + 0.5f);
-    int k = (int)kd;
-    float r = x - kd * 0.69314718f;
-    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
-    uint32_t bits = (uint32_t)(k + 127) << 23;
-    float sc; __builtin_memcpy(&sc, &bits, 4);
-    return p * sc;
-}
-
-static inline float logf_fast(float x) {
-    if (x <= 1e-30f) return -69.07755f;
-    uint32_t u; __builtin_memcpy(&u, &x, 4);
-    int e = (int)((u >> 23) & 0xFFu) - 127;
-    u = (u & 0x007FFFFFu) | 0x3F800000u;
-    float m; __builtin_memcpy(&m, &u, 4);
-    if (m > 1.41421356f) { m *= 0.5f; e++; }
-    float t = (m - 1.0f) / (m + 1.0f);
-    float t2 = t * t;
-    float s = t * (2.0f + t2 * (0.66666667f + t2 * (0.4f + t2 * 0.28571429f)));
-    return (float)e * 0.69314718f + s;
-}
-
-static inline void sincosf_fast(float x, float& s_out, float& c_out) {
-    float kd = __builtin_floorf(x * 0.63661977f + 0.5f);
-    int q = ((int)(int32_t)kd) & 3;
-    float r = (x - kd * 1.57079637f) + kd * 4.371139e-8f;
-    float r2 = r * r;
-    float sv = r * (1.0f + r2 * (-0.16666667f + r2 * (0.00833333f - r2 * 0.0001984127f)));
-    float cv = 1.0f + r2 * (-0.5f + r2 * (0.04166667f - r2 * 0.0013888889f));
-    float a = (q & 1) ? cv : sv;
-    float b = (q & 1) ? sv : cv;
-    s_out = (q & 2) ? -a : a;
-    c_out = ((q + 1) & 2) ? -b : b;
-}
-
 static inline float sqrtf_fast(float x) {
     if (x <= 0.0f) return 0.0f;
 #if defined(__ARM_FP) || defined(__riscv_flen) || defined(__XTENSA__) || defined(__aarch64__) || defined(__SSE__)
@@ -84,29 +51,16 @@ static inline int strcmp(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
-static inline float sin(float x) { float s, c; awa_emb_math::sincosf_fast(x, s, c); return s; }
-static inline float cos(float x) { float s, c; awa_emb_math::sincosf_fast(x, s, c); return c; }
-static inline float exp(float x) { return awa_emb_math::expf_fast(x); }
-static inline float log(float x) { return awa_emb_math::logf_fast(x); }
-static inline float log1p(float x) { return awa_emb_math::logf_fast(1.0f + x); }
-static inline float expm1(float x) { return awa_emb_math::expf_fast(x) - 1.0f; }
-static inline float pow(float a, float b) { return (a > 0.0f) ? awa_emb_math::expf_fast(b * awa_emb_math::logf_fast(a)) : 0.0f; }
+static inline float sin(float x) { float s, c; fast_sincosf(x, s, c); return s; }
+static inline float cos(float x) { float s, c; fast_sincosf(x, s, c); return c; }
+static inline float exp(float x) { return fast_expf(x); }
+static inline float log(float x) { return fast_logf(x); }
+static inline float log1p(float x) { return fast_logf(1.0f + x); }
+static inline float expm1(float x) { return fast_expf(x) - 1.0f; }
+static inline float pow(float a, float b) { return (a > 0.0f) ? fast_expf(b * fast_logf(a)) : 0.0f; }
 static inline float floor(float x) { return __builtin_floorf(x); }
 static inline float sqrt(float x) { return awa_emb_math::sqrtf_fast(x); }
 static inline float fabs(float x) { return __builtin_fabsf(x); }
-// Double overloads redirect directly to float32 -> ZERO soft-fp64 / libm bloat on ESP32 & Cortex-M!
-static inline float sin(double x) { return sin((float)x); }
-static inline float cos(double x) { return cos((float)x); }
-static inline float exp(double x) { return exp((float)x); }
-static inline float log(double x) { return log((float)x); }
-static inline float log10(double x) { return log((float)x) * 0.43429448f; }
-static inline float log1p(double x) { return log1p((float)x); }
-static inline float expm1(double x) { return expm1((float)x); }
-static inline float pow(double a, double b) { return pow((float)a, (float)b); }
-static inline float floor(double x) { return __builtin_floorf((float)x); }
-static inline float sqrt(double x) { return awa_emb_math::sqrtf_fast((float)x); }
-static inline float fabs(double x) { return __builtin_fabsf((float)x); }
 static inline int abs(int x) { return x < 0 ? -x : x; }
-static inline long long llround(float x) { return (long long)(x >= 0.0f ? x + 0.5f : x - 0.5f); }
-static inline long long llround(double x) { return llround((float)x); }
+static inline int llround(float x) { return (int)(x >= 0.0f ? x + 0.5f : x - 0.5f); }
 } // namespace std
