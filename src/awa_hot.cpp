@@ -954,6 +954,17 @@ static inline float frame_hz(const float* logf0, int t, int T) {
 }
 
 #if AWA_VOCODER_TIER == 2
+// Dynamic acoustic patches: the wavetable is cross-faded between evaluations, so steady frames need none of their own.
+// Up to PATCH_MAX frames share one evaluation while their mel-cepstra stay within PATCH_DIST of the previous one.
+static constexpr int PATCH_MAX = 3;
+static constexpr float PATCH_DIST = 3.0f;
+
+static inline float sq_dist(const float* a, const float* b, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += (a[i] - b[i]) * (a[i] - b[i]);
+    return s;
+}
+
 void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict zh_all, const float* __restrict zn_all,
                          int T, int ch, int cn, const float* __restrict phase, int n_phase,
                          int end0, int end1, float* __restrict pcm_out) {
@@ -976,9 +987,13 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
     float x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
     float x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
 
-    for (int t = 0; t < T; t++) {
+    auto steady = [&](int t, int ref) {
+        return sq_dist(zh_all + t * ch, zh_all + ref * ch, ch) + sq_dist(zn_all + t * cn, zn_all + ref * cn, cn) < PATCH_DIST;
+    };
+    for (int t0 = 0, t; t0 < T; t0 = t + 1) {
+        t = t0; // the patch covers frames t0..t and is evaluated at t
+        while (t0 > 0 && t + 1 < T && t + 1 - t0 < PATCH_MAX && steady(t, t0 - 1) && steady(t + 1, t0 - 1)) t++;
         float f_cur = frame_hz(logf0, t, T);
-        float f_nxt = frame_hz(logf0, t + 1, T);
 
         const float* zh = zh_all + t * ch;
         float h_nyq = 0.46f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
@@ -1035,9 +1050,15 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
         mk_bp(fc1, 1.25f, b0_1, a1_1, a2_1);
         mk_bp(fc2, 1.15f, b0_2, a1_2, a2_2);
 
-        float df = (f_nxt - f_cur) * (1.0f / (float)HOP), f = f_cur;
-        float* __restrict ot = out + t * HOP;
-        for (int j = 0; j < HOP; j++) {
+        const int n_patch = (t + 1 - t0) * HOP;
+        const float inv_patch = 1.0f / (float)n_patch;
+        float f = 0.0f, df = 0.0f;
+        float* __restrict ot = out + t0 * HOP;
+        for (int j = 0; j < n_patch; j++) {
+            if (j % HOP == 0) {
+                f = frame_hz(logf0, t0 + j / HOP, T);
+                df = (frame_hz(logf0, t0 + j / HOP + 1, T) - f) * (1.0f / (float)HOP);
+            }
             ph += f * (1.0f / (float)SR);
             if (ph >= 1.0f) ph -= 1.0f;
             float pos = ph * (float)WT_N;
@@ -1045,7 +1066,7 @@ void awa_vocode_zero_fft(const float* __restrict logf0, const float* __restrict 
             float fr = pos - (float)(int)pos;
             float v_prev = wt_prev[i0] + (wt_prev[i1] - wt_prev[i0]) * fr;
             float v_cur  = wt_cur[i0]  + (wt_cur[i1]  - wt_cur[i0])  * fr;
-            float voiced = v_prev + (v_cur - v_prev) * ((float)j * (1.0f / (float)HOP));
+            float voiced = v_prev + (v_cur - v_prev) * ((float)j * inv_patch);
 
             uint32_t lsb = lfsr & 1u; lfsr >>= 1; if (lsb) lfsr ^= 0xD0000001u;
             float wn = ((float)(int32_t)lfsr) * (1.73205f / 2147483648.0f);
